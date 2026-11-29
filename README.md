@@ -29,13 +29,11 @@
 
 ## Install
 
-**Mac with Apple silicon** — open the DMG and drag MyTube into Applications. It includes everything needed for local playback. [Download for Mac](https://github.com/mo1ein/mytube/releases/download/v1.1.0/mytube-1.1.0-macos-arm64.dmg)
-
-**Command-line install**
-
 ```sh
 curl -fsSL https://raw.githubusercontent.com/mo1ein/mytube/main/packaging/install.sh -o install-mytube.sh && sh install-mytube.sh
 ```
+
+You can also download the installer for your platform from [GitHub Releases](https://github.com/mo1ein/mytube/releases).
 
 ### First launch
 
