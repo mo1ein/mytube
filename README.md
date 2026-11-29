@@ -1,9 +1,9 @@
 <h1 align="center">MyTube</h1>
 
-<p align="center">A YouTube-style home for the videos on your device. Fast and just about 20 MB to download.</p>
+<p align="center">A YouTube-style home for the videos on your device.</p>
 
 <p align="center">
-  <a href="#macos"><img src="https://img.shields.io/badge/macOS-222222?style=for-the-badge&amp;logo=apple&amp;logoColor=white" alt="Install on macOS"></a>
+  <a href="https://github.com/mo1ein/mytube/releases/download/v1.0.1/mytube-1.0.1-macos-arm64.dmg"><img src="https://img.shields.io/badge/macOS-222222?style=for-the-badge&amp;logo=apple&amp;logoColor=white" alt="Download for Apple silicon"></a>
   <a href="#linux"><img src="https://img.shields.io/badge/Linux-FCC624?style=for-the-badge&amp;logo=linux&amp;logoColor=black" alt="Install on Linux"></a>
   <a href="#windows"><img src="https://img.shields.io/badge/Windows-0078D4?style=for-the-badge" alt="Install on Windows"></a>
 </p>
@@ -29,11 +29,15 @@
 
 ## Install
 
+**Mac with Apple silicon** — open the DMG and drag MyTube into Applications. It includes everything needed for local playback. [Download for Mac](https://github.com/mo1ein/mytube/releases/download/v1.0.1/mytube-1.0.1-macos-arm64.dmg)
+
+**Command-line install**
+
 ```sh
-curl -fsSL https://raw.githubusercontent.com/mo1ein/mytube/v1.0.1/packaging/install.sh -o install-mytube.sh && sh install-mytube.sh
+curl -fsSL https://raw.githubusercontent.com/mo1ein/mytube/main/packaging/install.sh -o install-mytube.sh && sh install-mytube.sh
 ```
 
 ### First launch
 
-> On first launch, MyTube looks for videos on mounted local drives. To choose exactly what appears, open **Manage sources** and add a folder or turn off automatic scanning. The catalog, previews, and playback stay local. Setup downloads dependencies, and you can opt to search OpenSubtitles from the player.
+> On first launch, MyTube looks for videos on mounted local drives. To choose exactly what appears, open **Manage sources** and add a folder or turn off automatic scanning. The catalog, previews, and playback stay local. You can opt to search OpenSubtitles from the player.
 

@@ -102,7 +102,7 @@ def build(app, dmg):
         run("codesign", "--verify", "--deep", "--strict", bundled)
         (stage / "Applications").symlink_to("/Applications")
         image = Path(work) / "MyTube.dmg"
-        run("hdiutil", "create", "-volname", "MyTube", "-format", "UDZO",
+        run("hdiutil", "create", "-volname", "MyTube", "-format", "ULMO",
             "-srcfolder", stage, image)
         image.replace(dmg)
 
