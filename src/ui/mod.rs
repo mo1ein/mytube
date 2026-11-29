@@ -370,6 +370,15 @@ impl MyTube {
         self.pending_play = None;
         self.cursor = self.browser.position(video.id);
         self.pending_keyboard_selection = false;
+        if video.stream.is_some() {
+            self.playback_request = None;
+            self.watch.take_request();
+            if view == PlaybackView::FullPlayer {
+                self.watch.restore();
+            }
+            self.watch.open(video, None, &self.service);
+            return;
+        }
         self.playback_request = Some(RequestedVideo {
             key: video.thumbnail_key(),
             view,
@@ -384,7 +393,7 @@ impl MyTube {
             .viewport()
             .filter(|_| visible)
             .filter_map(|index| self.browser.get(index))
-            .chain(self.watch.video())
+            .chain(self.watch.video().filter(|v| v.stream.is_none()))
             .chain(self.detail.as_ref());
         if !videos
             .clone()
@@ -393,6 +402,20 @@ impl MyTube {
         {
             self.visible_videos = videos.clone().map(Video::thumbnail_key).collect();
             self.service.watch_visible(videos.cloned().collect());
+        }
+    }
+
+    fn play_queue_item(&mut self, index: usize) {
+        if self
+            .watch
+            .video()
+            .is_some_and(|video| video.stream.is_some())
+        {
+            if let Some(link) = self.settings.streams.get(index).cloned() {
+                self.play(Video::from_stream(link), PlaybackView::Current);
+            }
+        } else {
+            self.play_at(index, PlaybackView::Current);
         }
     }
 
@@ -449,7 +472,11 @@ impl MyTube {
             return;
         }
         if let Some(video) = self.watch.video().filter(|_| !self.watch.mini()) {
-            ctx.copy_text(crate::service::clipboard_paths([video.path.as_path()]));
+            let value = video.stream.as_ref().map_or_else(
+                || crate::service::clipboard_paths([video.path.as_path()]),
+                |link| link.as_str().to_owned(),
+            );
+            ctx.copy_text(value);
         } else if self.range_request.is_none() && !self.selection.is_empty() {
             self.service
                 .send(Action::CopyPaths(self.selection.iter().copied().collect()));
@@ -2705,8 +2732,12 @@ impl MyTube {
             } else {
                 ui.available_rect_before_wrap()
             };
-            self.watch
-                .show_playlist(ui, &mut self.browser, &mut self.thumbs);
+            self.watch.show_playlist(
+                ui,
+                &mut self.browser,
+                &mut self.thumbs,
+                &self.settings.streams,
+            );
             ui.scope_builder(egui::UiBuilder::new().max_rect(player), |ui| {
                 ui.set_clip_rect(player);
                 self.watch.show(
@@ -2722,7 +2753,11 @@ impl MyTube {
             self.watch.settings_panel.sidebar = None;
             if self.watch.mini() {
                 let shortcuts = self.keys_allowed(ui.ctx());
-                let queue = watch::Queue::for_video(&self.browser, self.watch.video());
+                let queue = watch::Queue::for_video(
+                    &self.browser,
+                    self.watch.video(),
+                    &self.settings.streams,
+                );
                 self.watch
                     .show_mini(ui, &queue, &mut self.thumbs, &self.service, shortcuts);
             } else {
@@ -2740,7 +2775,7 @@ impl MyTube {
         }
         self.watch_visible_videos();
         if let Some(position) = self.watch.take_request() {
-            self.play_at(position, PlaybackView::Current);
+            self.play_queue_item(position);
         }
         self.thumbs.flush(&self.service);
         self.thumbs.hover.flush(&self.service);
@@ -2824,11 +2859,12 @@ impl MyTube {
         theme::apply(ctx, self.appearance);
         self.watch.save_checkpoint(&self.service, false);
         #[cfg(target_os = "macos")]
-        if let Some(index) = self
-            .watch
-            .update_now_playing(&watch::Queue::for_video(&self.browser, self.watch.video()))
-        {
-            self.play_at(index, PlaybackView::Current);
+        if let Some(index) = self.watch.update_now_playing(&watch::Queue::for_video(
+            &self.browser,
+            self.watch.video(),
+            &self.settings.streams,
+        )) {
+            self.play_queue_item(index);
             ctx.request_repaint();
         }
     }
@@ -3307,7 +3343,7 @@ mod tests {
         }
     }
 
-    fn click_at(position: egui::Pos2, modifiers: Modifiers) -> Vec<egui::Event> {
+    pub(super) fn click_at(position: egui::Pos2, modifiers: Modifiers) -> Vec<egui::Event> {
         vec![
             egui::Event::PointerMoved(position),
             egui::Event::PointerButton {

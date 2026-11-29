@@ -31,7 +31,26 @@ struct Client(Arc<ffi::Client>);
 
 impl Client {
     fn open() -> Result<Self> {
-        Ok(Self(Arc::new(ffi::Client::open(&[])?)))
+        let Some(extractor) = crate::media::locate("yt-dlp") else {
+            return Ok(Self(Arc::new(ffi::Client::open(&[])?)));
+        };
+        // Exclude ordinary URLs from the hook. Only explicit ytdl:// loads use it.
+        let path = extractor.to_string_lossy();
+        let script = CString::new(format!(
+            "ytdl_hook-exclude=.,ytdl_hook-ytdl_path=%{}%{path}",
+            path.len()
+        ))?;
+        let mut options = vec![(c"ytdl", c"yes"), (c"script-opts", script.as_c_str())];
+        let runtime = crate::media::locate("qjs")
+            .map(|p| ("quickjs", p))
+            .or_else(|| crate::media::locate("deno").map(|p| ("deno", p)));
+        let raw;
+        if let Some((name, path)) = runtime {
+            let value = format!("{name}:{}", path.display());
+            raw = CString::new(format!("js-runtimes=%{}%{value}", value.len()))?;
+            options.push((c"ytdl-raw-options", raw.as_c_str()));
+        }
+        Ok(Self(Arc::new(ffi::Client::open(&options)?)))
     }
 }
 
@@ -84,6 +103,7 @@ pub struct Playback {
     pub ready: bool,
     frame_ready: bool,
     pub error: Option<String>,
+    pub youtube_sign_in: bool,
     tool_notice: Option<(String, bool)>,
     pub scripts: Arc<[PathBuf]>,
     pub inspection: Arc<[(String, String)]>,
@@ -119,6 +139,7 @@ impl Default for Playback {
             ready: false,
             frame_ready: false,
             error: None,
+            youtube_sign_in: false,
             tool_notice: None,
             scripts: Arc::from([]),
             inspection: Arc::from([]),
@@ -427,14 +448,33 @@ impl Client {
     }
 
     fn load(&self, load: Load) -> Result<i64> {
-        files::check_file(&load.video)?;
-        let path = if cfg!(windows) {
-            CString::new(load.video.path.to_string_lossy().as_bytes())?
+        let path = if let Some(link) = &load.video.stream {
+            if link.is_youtube() {
+                ensure!(
+                    self.property("options/ytdl").as_deref() == Some("yes"),
+                    "YouTube playback requires yt-dlp. Reinstall MyTube or install yt-dlp on your PATH."
+                );
+                CString::new(format!("ytdl://{}", link.as_str()))?
+            } else {
+                CString::new(link.as_str())?
+            }
         } else {
-            CString::new(load.video.path.as_os_str().as_encoded_bytes())?
+            files::check_file(&load.video)?;
+            if cfg!(windows) {
+                CString::new(load.video.path.to_string_lossy().as_bytes())?
+            } else {
+                CString::new(load.video.path.as_os_str().as_encoded_bytes())?
+            }
         };
-        if let Some(at) = load.start.filter(|at| at.is_finite() && *at > 0.0) {
-            let options = CString::new(format!("start={at:.3}"))?;
+        let options = if load.video.stream.is_some() {
+            // HLS manifests refer to other network resources. Scope this to the stream.
+            Some(c"access-references=yes".to_owned())
+        } else if let Some(at) = load.start.filter(|at| at.is_finite() && *at > 0.0) {
+            Some(CString::new(format!("start={at:.3}"))?)
+        } else {
+            None
+        };
+        if let Some(options) = options {
             // mpv 0.38 added a playlist index before the per-file options.
             if let Err(error) =
                 self.command_sync(&[c"loadfile", &path, c"replace", c"-1", &options])
@@ -659,6 +699,93 @@ mod tool_tests {
         process::Command,
         time::{Duration, Instant},
     };
+
+    #[test]
+    #[ignore = "requires libmpv and a yt-dlp fixture that reports a sign-in requirement"]
+    fn youtube_sign_in_reaches_player_state() -> Result<()> {
+        let link = crate::model::StreamLink::parse("https://www.youtube.com/watch?v=sPGzM3ktJVE")?;
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            link.youtube_embed_url().as_deref(),
+            Some("https://www.youtube.com/embed/sPGzM3ktJVE")
+        );
+        let core = Client::open()?;
+        let state = Arc::new(Mutex::new(Playback::default()));
+        let (commands, incoming) = unbounded();
+        let worker_state = state.clone();
+        let handle = thread::spawn(move || {
+            control_loop(
+                core,
+                incoming,
+                Default::default(),
+                worker_state,
+                Default::default(),
+            )
+        });
+        commands.send(Control::Load(Load {
+            video: Box::new(Video::from_stream(link)),
+            start: None,
+            paused: false,
+            id: 0,
+        }))?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let recognized = loop {
+            let playback = state.lock().unwrap().clone();
+            if playback.error.is_some() && playback.youtube_sign_in {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        commands.send(Control::Exit)?;
+        handle.join().unwrap();
+        ensure!(recognized, "player did not surface the sign-in requirement");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires libmpv and a video stream at MYTUBE_TEST_STREAM_URL"]
+    fn native_network_stream_decodes_video() -> Result<()> {
+        let link = crate::model::StreamLink::parse(&std::env::var("MYTUBE_TEST_STREAM_URL")?)?;
+        let core = Client::open()?;
+        core.command_sync(&[c"set", c"vo", c"null"])?;
+        core.command_sync(&[c"set", c"ao", c"null"])?;
+        let mut events = core.events()?;
+        let entry = core.load(Load {
+            video: Box::new(Video::from_stream(link)),
+            start: None,
+            paused: false,
+            id: 1,
+        })?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            match events.next(0.1) {
+                Event::PlaybackRestart => {
+                    ensure!(
+                        core.property("video-params/w").is_some(),
+                        "stream has no decoded video"
+                    );
+                    if std::env::var_os("MYTUBE_TEST_EXPECT_AUDIO").is_some() {
+                        ensure!(
+                            core.property("audio-params/samplerate").is_some(),
+                            "stream has no decoded audio"
+                        );
+                    }
+                    return Ok(());
+                }
+                Event::EndFile {
+                    entry: ended,
+                    reason: ffi::EndReason::Error(code),
+                } if ended == entry => {
+                    anyhow::bail!("stream playback failed: {}", core.error(code))
+                }
+                _ => {}
+            }
+        }
+        anyhow::bail!("stream did not begin playing")
+    }
 
     #[test]
     #[ignore = "requires the installed FFmpeg and libmpv runtime"]

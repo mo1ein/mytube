@@ -502,6 +502,7 @@ enum Property {
     Rotate,
     Video,
     SecondarySubtitle,
+    ExtractorError,
 }
 
 const OBSERVATIONS: &[(Property, &std::ffi::CStr, Format)] = &[
@@ -518,6 +519,11 @@ const OBSERVATIONS: &[(Property, &std::ffi::CStr, Format)] = &[
     (Property::Aspect, c"video-out-params/aspect", Format::Double),
     (Property::Rotate, c"video-out-params/rotate", Format::Double),
     (Property::Video, c"vid", Format::String),
+    (
+        Property::ExtractorError,
+        c"user-data/mpv/ytdl/json-subprocess-result/stderr",
+        Format::String,
+    ),
     (
         Property::SecondarySubtitle,
         c"secondary-sid",
@@ -572,6 +578,11 @@ fn update_state(
                 (Muted, Value::Flag(value)) => state.muted = value,
                 (Ended, Value::Flag(value)) if !previewing => state.ended = value,
                 (Captions, Value::Flag(value)) => state.captions = value,
+                (ExtractorError, Value::String(Some(error)))
+                    if error.to_ascii_lowercase().contains("sign in") =>
+                {
+                    state.youtube_sign_in = true;
+                }
                 (property, Value::String(value)) => {
                     let id = value.and_then(|name| name.parse().ok());
                     match property {
