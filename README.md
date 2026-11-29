@@ -3,7 +3,7 @@
 <p align="center">A YouTube-style home for the videos on your device.</p>
 
 <p align="center">
-  <a href="https://github.com/mo1ein/mytube/releases/download/v1.0.1/mytube-1.0.1-macos-arm64.dmg"><img src="https://img.shields.io/badge/macOS-222222?style=for-the-badge&amp;logo=apple&amp;logoColor=white" alt="Download for Apple silicon"></a>
+  <a href="https://github.com/mo1ein/mytube/releases/download/v1.1.0/mytube-1.1.0-macos-arm64.dmg"><img src="https://img.shields.io/badge/macOS-222222?style=for-the-badge&amp;logo=apple&amp;logoColor=white" alt="Download for Apple silicon"></a>
   <a href="#linux"><img src="https://img.shields.io/badge/Linux-FCC624?style=for-the-badge&amp;logo=linux&amp;logoColor=black" alt="Install on Linux"></a>
   <a href="#windows"><img src="https://img.shields.io/badge/Windows-0078D4?style=for-the-badge" alt="Install on Windows"></a>
 </p>
@@ -29,7 +29,7 @@
 
 ## Install
 
-**Mac with Apple silicon** — open the DMG and drag MyTube into Applications. It includes everything needed for local playback. [Download for Mac](https://github.com/mo1ein/mytube/releases/download/v1.0.1/mytube-1.0.1-macos-arm64.dmg)
+**Mac with Apple silicon** — open the DMG and drag MyTube into Applications. It includes everything needed for local playback. [Download for Mac](https://github.com/mo1ein/mytube/releases/download/v1.1.0/mytube-1.1.0-macos-arm64.dmg)
 
 **Command-line install**
 
