@@ -1,5 +1,3 @@
-mod ffi;
-mod glass;
 pub mod options;
 mod precise;
 #[cfg(target_os = "macos")]
@@ -7,50 +5,62 @@ mod recognition;
 mod render;
 pub mod subtitles;
 pub(crate) mod thumbnail;
+mod worker;
 
 use std::{
-    env,
-    ffi::{CStr, CString, c_char, c_void},
-    path::{Path, PathBuf},
-    ptr::NonNull,
+    ffi::CString,
+    path::PathBuf,
     sync::{Arc, Mutex},
     thread,
 };
 
-use anyhow::{Context as _, Result, bail, ensure};
-use crossbeam_channel::{Receiver, Sender, bounded, select, unbounded};
-use eframe::{egui, glow};
+use anyhow::{Context as _, Result, ensure};
+use crossbeam_channel::{Sender, unbounded};
+use eframe::egui;
 
 use crate::{files, model::Video};
 
-use ffi::Api;
-pub use glass::Glass;
+use mytube_native::mpv as ffi;
+pub use mytube_native::{GlProc, Glass, VideoMask};
 pub use precise::{PreciseFinish, PreciseId};
-use precise::{PrecisePlayback, Target};
-use render::Renderer;
+use render::VideoSurface;
+use worker::control_loop;
 
-/// The player outline in page coordinates, including any letterbox bars.
-#[derive(Clone, Copy)]
-pub struct VideoMask {
-    pub frame: egui::Rect,
-    pub radius: u8,
-}
+#[derive(Clone)]
+struct Client(Arc<ffi::Client>);
 
-impl VideoMask {
-    /// A docked control shares only the outer corners it reaches.
-    pub fn corners(self, rect: egui::Rect) -> egui::CornerRadius {
-        let rect = rect.expand(0.01);
-        let corner = |pos| if rect.contains(pos) { self.radius } else { 0 };
-        egui::CornerRadius {
-            nw: corner(self.frame.left_top()),
-            ne: corner(self.frame.right_top()),
-            sw: corner(self.frame.left_bottom()),
-            se: corner(self.frame.right_bottom()),
+impl Client {
+    fn open() -> Result<Self> {
+        let Some(extractor) = crate::media::locate("yt-dlp") else {
+            return Ok(Self(Arc::new(ffi::Client::open(&[])?)));
+        };
+        // Exclude ordinary URLs from the hook. Only explicit ytdl:// loads use it.
+        let path = extractor.to_string_lossy();
+        let script = CString::new(format!(
+            "ytdl_hook-exclude=.,ytdl_hook-ytdl_path=%{}%{path}",
+            path.len()
+        ))?;
+        let mut options = vec![(c"ytdl", c"yes"), (c"script-opts", script.as_c_str())];
+        let runtime = crate::media::locate("qjs")
+            .map(|p| ("quickjs", p))
+            .or_else(|| crate::media::locate("deno").map(|p| ("deno", p)));
+        let raw;
+        if let Some((name, path)) = runtime {
+            let value = format!("{name}:{}", path.display());
+            raw = CString::new(format!("js-runtimes=%{}%{value}", value.len()))?;
+            options.push((c"ytdl-raw-options", raw.as_c_str()));
         }
+        Ok(Self(Arc::new(ffi::Client::open(&options)?)))
     }
 }
 
-pub type GlProc = Arc<dyn Fn(&CStr) -> *const c_void + Send + Sync>;
+impl std::ops::Deref for Client {
+    type Target = ffi::Client;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
 
 pub const MIN_SPEED: f64 = 0.25;
 pub const MAX_SPEED: f64 = 4.0;
@@ -93,6 +103,7 @@ pub struct Playback {
     pub ready: bool,
     frame_ready: bool,
     pub error: Option<String>,
+    pub youtube_sign_in: bool,
     tool_notice: Option<(String, bool)>,
     pub scripts: Arc<[PathBuf]>,
     pub inspection: Arc<[(String, String)]>,
@@ -128,6 +139,7 @@ impl Default for Playback {
             ready: false,
             frame_ready: false,
             error: None,
+            youtube_sign_in: false,
             tool_notice: None,
             scripts: Arc::from([]),
             inspection: Arc::from([]),
@@ -209,7 +221,7 @@ pub enum PlayerTool {
     Filter(options::FilterPreset, bool),
 }
 
-impl Core {
+impl Client {
     fn equalizer(&self, gains: [i8; 10]) -> Result<()> {
         let bands: Vec<_> = options::EQ_FREQUENCIES
             .into_iter()
@@ -387,86 +399,7 @@ pub struct Load {
     id: u64,
 }
 
-struct Core {
-    api: Api,
-    handle: NonNull<c_void>,
-}
-
-// mpv's client handle can be used by concurrent callers. Event reads are
-// confined to one thread and the GL render context is owned separately.
-unsafe impl Send for Core {}
-unsafe impl Sync for Core {}
-
-impl Core {
-    fn open() -> Result<Self> {
-        let api = library()?;
-        let handle =
-            NonNull::new(unsafe { (api.mpv_create)() }).context("Could not start libmpv")?;
-        let core = Self { api, handle };
-        let set_option = |key: &CStr, value: &CStr| {
-            core.check(unsafe {
-                (core.api.mpv_set_option_string)(core.handle.as_ptr(), key.as_ptr(), value.as_ptr())
-            })
-            .with_context(|| format!("Setting mpv option {}", key.to_string_lossy()))
-        };
-        // Older libmpv releases use the original name for the software-friendly profile.
-        set_option(c"profile", c"fast").or_else(|_| set_option(c"profile", c"sw-fast"))?;
-        for (key, value) in [
-            (c"vo", c"libmpv"),
-            (c"idle", c"yes"),
-            (c"keep-open", c"yes"),
-            (c"config", c"no"),
-            (c"load-scripts", c"no"),
-            (c"ytdl", c"no"),
-            (c"access-references", c"no"),
-            (c"hwdec", c"auto-safe"),
-            (c"terminal", c"no"),
-            (c"osc", c"no"),
-            (c"volume-max", c"100"),
-            (c"input-default-bindings", c"no"),
-        ] {
-            set_option(key, value)?;
-        }
-        core.check(unsafe { (core.api.mpv_initialize)(core.handle.as_ptr()) })?;
-        Ok(core)
-    }
-
-    fn check(&self, code: i32) -> Result<()> {
-        ensure!(code >= 0, "{}", self.error(code));
-        Ok(())
-    }
-
-    fn error(&self, code: i32) -> String {
-        unsafe { CStr::from_ptr((self.api.mpv_error_string)(code)) }
-            .to_string_lossy()
-            .into_owned()
-    }
-
-    fn supports_option(&self, key: &str) -> bool {
-        self.property(&format!("option-info/{key}/name")).is_some()
-    }
-
-    fn property(&self, name: &str) -> Option<String> {
-        let name = CString::new(name).ok()?;
-        let mut text: *mut c_char = std::ptr::null_mut();
-        let code = unsafe {
-            (self.api.mpv_get_property)(
-                self.handle.as_ptr(),
-                name.as_ptr(),
-                ffi::STRING,
-                std::ptr::from_mut(&mut text).cast(),
-            )
-        };
-        if code < 0 || text.is_null() {
-            return None;
-        }
-        let value = unsafe { CStr::from_ptr(text) }
-            .to_string_lossy()
-            .into_owned();
-        unsafe { (self.api.mpv_free)(text.cast()) };
-        Some(value)
-    }
-
+impl Client {
     fn tracks(&self) -> Arc<[Track]> {
         let count = self
             .property("track-list/count")
@@ -514,29 +447,34 @@ impl Core {
             .into()
     }
 
-    fn command(&self, arguments: &[&CStr], reply: u64) -> Result<()> {
-        let mut pointers: Vec<_> = arguments.iter().map(|argument| argument.as_ptr()).collect();
-        pointers.push(std::ptr::null());
-        self.check(unsafe {
-            (self.api.mpv_command_async)(self.handle.as_ptr(), reply, pointers.as_ptr())
-        })
-    }
-
-    fn command_sync(&self, arguments: &[&CStr]) -> Result<()> {
-        let mut pointers: Vec<_> = arguments.iter().map(|arg| arg.as_ptr()).collect();
-        pointers.push(std::ptr::null());
-        self.check(unsafe { (self.api.mpv_command)(self.handle.as_ptr(), pointers.as_ptr()) })
-    }
-
     fn load(&self, load: Load) -> Result<i64> {
-        files::check_file(&load.video)?;
-        let path = if cfg!(windows) {
-            CString::new(load.video.path.to_string_lossy().as_bytes())?
+        let path = if let Some(link) = &load.video.stream {
+            if link.is_youtube() {
+                ensure!(
+                    self.property("options/ytdl").as_deref() == Some("yes"),
+                    "YouTube playback requires yt-dlp. Reinstall MyTube or install yt-dlp on your PATH."
+                );
+                CString::new(format!("ytdl://{}", link.as_str()))?
+            } else {
+                CString::new(link.as_str())?
+            }
         } else {
-            CString::new(load.video.path.as_os_str().as_encoded_bytes())?
+            files::check_file(&load.video)?;
+            if cfg!(windows) {
+                CString::new(load.video.path.to_string_lossy().as_bytes())?
+            } else {
+                CString::new(load.video.path.as_os_str().as_encoded_bytes())?
+            }
         };
-        if let Some(at) = load.start.filter(|at| at.is_finite() && *at > 0.0) {
-            let options = CString::new(format!("start={at:.3}"))?;
+        let options = if load.video.stream.is_some() {
+            // HLS manifests refer to other network resources. Scope this to the stream.
+            Some(c"access-references=yes".to_owned())
+        } else if let Some(at) = load.start.filter(|at| at.is_finite() && *at > 0.0) {
+            Some(CString::new(format!("start={at:.3}"))?)
+        } else {
+            None
+        };
+        if let Some(options) = options {
             // mpv 0.38 added a playlist index before the per-file options.
             if let Err(error) =
                 self.command_sync(&[c"loadfile", &path, c"replace", c"-1", &options])
@@ -554,58 +492,6 @@ impl Core {
     }
 }
 
-impl Drop for Core {
-    fn drop(&mut self) {
-        unsafe { (self.api.mpv_terminate_destroy)(self.handle.as_ptr()) };
-    }
-}
-
-fn library() -> Result<Api> {
-    if let Some(path) = crate::setting("LIBMPV").map(PathBuf::from) {
-        ensure!(
-            path.is_absolute(),
-            "MYTUBE_LIBMPV must point to an absolute path"
-        );
-        return Api::open(&path);
-    }
-    let path = Path::new(if cfg!(windows) {
-        "libmpv-2.dll"
-    } else if cfg!(target_os = "macos") {
-        "libmpv.2.dylib"
-    } else {
-        "libmpv.so.2"
-    });
-    if let Ok(exe) = env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        let bundled = dir.join(path);
-        if bundled.is_file() {
-            return Api::open(&bundled);
-        }
-        #[cfg(target_os = "macos")]
-        if let Some(contents) = dir.parent()
-            && let Ok(location) = std::fs::read_to_string(contents.join("Resources/libmpv-path"))
-        {
-            let library = PathBuf::from(location.trim());
-            if library.is_absolute() && library.is_file() {
-                return Api::open(&library);
-            }
-        }
-    }
-    #[cfg(target_os = "macos")]
-    for prefix in ["/opt/homebrew", "/usr/local"] {
-        let library = Path::new(prefix).join("opt/mpv/lib").join(path);
-        if library.is_file() {
-            return Api::open(&library);
-        }
-    }
-    #[cfg(not(windows))]
-    if let Ok(library) = Api::open(path) {
-        return Ok(library);
-    }
-    bail!("MyTube couldn't find the libmpv playback engine. Run the MyTube installer again.")
-}
-
 // One wake in the command queue is enough to deliver the latest position.
 type PreviewMailbox = Arc<Mutex<Option<(PreciseId, f64)>>>;
 
@@ -614,12 +500,12 @@ pub struct Session {
     commands: Sender<Control>,
     preview: PreviewMailbox,
     state: Arc<Mutex<Playback>>,
-    renderer: Arc<Mutex<Renderer>>,
+    surface: VideoSurface,
 }
 
 impl Session {
     pub fn open(ctx: &egui::Context, loader: GlProc) -> Result<Self> {
-        let core = Arc::new(Core::open()?);
+        let core = Client::open()?;
         let unavailable_options = options::OPTIONS
             .iter()
             .filter(|option| !core.supports_option(option.key))
@@ -627,7 +513,7 @@ impl Session {
             .collect();
         let (commands, incoming) = unbounded();
         let state = Arc::new(Mutex::new(Playback::default()));
-        let renderer = Renderer::new(
+        let surface = VideoSurface::new(
             core.clone(),
             loader,
             commands.clone(),
@@ -638,13 +524,16 @@ impl Session {
         let gui = ctx.clone();
         let preview = PreviewMailbox::default();
         let worker_preview = preview.clone();
-        thread::spawn(move || control_loop(core, incoming, worker_preview, worker_state, gui));
+        thread::Builder::new()
+            .name("mytube-playback".into())
+            .spawn(move || control_loop(core, incoming, worker_preview, worker_state, gui))
+            .context("Could not start the playback worker")?;
         Ok(Self {
             unavailable_options,
             commands,
             preview,
             state,
-            renderer: Arc::new(Mutex::new(renderer)),
+            surface,
         })
     }
 
@@ -665,7 +554,7 @@ impl Session {
         };
         drop(state);
         self.preview.lock().unwrap().take();
-        self.renderer.lock().unwrap().load(Load {
+        self.surface.load(Load {
             video: Box::new(video),
             start,
             paused,
@@ -762,7 +651,7 @@ impl Session {
     }
 
     pub fn stop(&self) {
-        self.renderer.lock().unwrap().cancel_pending();
+        self.surface.cancel_pending();
         let mut state = self.state.lock().unwrap();
         state.load_id = state.load_id.wrapping_add(1);
         state.frame_ready = false;
@@ -781,518 +670,122 @@ impl Session {
         glass: Vec<Glass>,
         mask: VideoMask,
     ) -> egui::PaintCallback {
-        let renderer = self.renderer.clone();
-        let load_id = self.load_id();
-        egui::PaintCallback {
-            rect,
-            callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |info, painter| {
-                renderer
-                    .lock()
-                    .unwrap()
-                    .draw(info, painter, &glass, load_id, mask);
-            })),
-        }
+        self.surface.callback(rect, glass, self.load_id(), mask)
     }
 
-    pub fn shutdown(&self, gl: Option<&glow::Context>) {
-        self.renderer.lock().unwrap().destroy(gl);
+    pub fn shutdown(&self, gl: Option<&mytube_native::CurrentGl<'_>>) {
+        self.surface.shutdown(gl);
         self.send(Control::Exit);
     }
 }
 
-extern "C" fn wake_client(data: *mut c_void) {
-    // The sender remains allocated until mpv's callback has been detached.
-    let signal = unsafe { &*data.cast::<Sender<()>>() };
-    let _ = signal.try_send(());
-}
-
-#[cfg(target_os = "macos")]
-fn recognize_frame(
-    core: &Core,
-    id: u64,
-    state: &Arc<Mutex<Playback>>,
-    gui: &egui::Context,
-) -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("frame.png");
-    core.tool(PlayerTool::Screenshot(path.clone(), false))?;
-    {
-        let mut current = state.lock().unwrap();
-        if current.load_id != id {
-            return Ok(());
-        }
-        current.recognizing = true;
-        current.recognized_text = None;
+impl Drop for Session {
+    fn drop(&mut self) {
+        // File dialogs and native media controls can outlive the session's
+        // sender, so explicitly stop the worker even on early teardown.
+        self.send(Control::Exit);
     }
-    let state = state.clone();
-    let gui = gui.clone();
-    thread::spawn(move || {
-        let result = recognition::text(&path);
-        drop(dir);
-        let mut current = state.lock().unwrap();
-        if current.load_id == id {
-            current.recognizing = false;
-            match result {
-                Ok(text) => current.recognized_text = Some(text.into()),
-                Err(error) => current.tool_notice = Some((error.to_string(), true)),
-            }
-            gui.request_repaint_of(egui::ViewportId::ROOT);
-        }
-    });
-    Ok(())
-}
-
-fn apply_tool(
-    core: &Core,
-    id: u64,
-    tool: PlayerTool,
-    state: &Arc<Mutex<Playback>>,
-    gui: &egui::Context,
-) {
-    #[cfg(target_os = "macos")]
-    if matches!(tool, PlayerTool::ReadText) {
-        let busy = state.lock().unwrap().recognizing;
-        if !busy && let Err(error) = recognize_frame(core, id, state, gui) {
-            state.lock().unwrap().tool_notice = Some((error.to_string(), true));
-        }
-        gui.request_repaint_of(egui::ViewportId::ROOT);
-        return;
-    }
-    let refresh = matches!(tool, PlayerTool::ExternalTrack(..));
-    let script = if let PlayerTool::LoadScript(path) = &tool {
-        Some(path.clone())
-    } else {
-        None
-    };
-    let result = core.tool(tool);
-    let tracks = (result.is_ok() && refresh).then(|| core.tracks());
-    let mut current = state.lock().unwrap();
-    if result.is_ok()
-        && let Some(path) = script
-        && !current.scripts.contains(&path)
-    {
-        let mut scripts = current.scripts.to_vec();
-        scripts.push(path);
-        current.scripts = scripts.into();
-    }
-    if current.load_id == id {
-        if let Some(tracks) = tracks {
-            current.tracks = tracks;
-        }
-        match result {
-            Ok(Some(message)) => current.tool_notice = Some((message, false)),
-            Err(error) => current.tool_notice = Some((error.to_string(), true)),
-            Ok(None) => {}
-        }
-        gui.request_repaint_of(egui::ViewportId::ROOT);
-    }
-}
-
-fn control_loop(
-    core: Arc<Core>,
-    commands: Receiver<Control>,
-    preview: PreviewMailbox,
-    state: Arc<Mutex<Playback>>,
-    gui: egui::Context,
-) {
-    let (wake, events) = bounded::<()>(1);
-    let mut wake = Box::new(wake);
-    let handle = core.handle.as_ptr();
-    unsafe {
-        (core.api.mpv_set_wakeup_callback)(
-            handle,
-            Some(wake_client),
-            std::ptr::from_mut(&mut *wake).cast(),
-        );
-        for (tag, property, format) in [
-            (1, c"time-pos", ffi::DOUBLE),
-            (2, c"duration", ffi::DOUBLE),
-            (3, c"pause", ffi::FLAG),
-            (4, c"volume", ffi::DOUBLE),
-            (5, c"mute", ffi::FLAG),
-            (6, c"eof-reached", ffi::FLAG),
-            (7, c"speed", ffi::DOUBLE),
-            (8, c"sub-visibility", ffi::FLAG),
-            (9, c"aid", ffi::STRING),
-            (10, c"sid", ffi::STRING),
-            (13, c"vid", ffi::STRING),
-            (14, c"secondary-sid", ffi::STRING),
-            (11, c"video-out-params/aspect", ffi::DOUBLE),
-            (12, c"video-out-params/rotate", ffi::DOUBLE),
-        ] {
-            (core.api.mpv_observe_property)(handle, tag, property.as_ptr(), format);
-        }
-    }
-    let mut expected = None;
-    let mut started = None;
-    let mut restarted = false;
-    let mut precise: Option<PrecisePlayback> = None;
-    loop {
-        select! {
-            recv(commands) -> command => {
-                let Ok(command) = command else { break; };
-                if matches!(command, Control::Exit) { break; }
-                let snapshot = state.lock().unwrap().clone();
-                let load_id = snapshot.load_id;
-                if precise.as_ref().is_some_and(|seek| seek.id.load != load_id) {
-                    precise = None;
-                }
-                let result = match command {
-                    Control::Inspect(id, custom) => {
-                        if id == load_id && snapshot.ready {
-                            let rows: Vec<_> = options::INSPECT_PROPERTIES.iter().copied()
-                                .chain(custom.iter().map(String::as_str))
-                                .map(|k| (k.to_owned(),core.property(k).unwrap_or_else(|| "—".into())))
-                                .collect();
-                            let mut current = state.lock().unwrap();
-                            if current.load_id == id { current.inspection = rows.into(); }
-                            gui.request_repaint_of(egui::ViewportId::ROOT);
-                        }
-                        Ok(())
-                    }
-                    Control::Equalizer(gains) => {
-                        if let Err(error) = core.equalizer(gains) {
-                            state.lock().unwrap().tool_notice = Some((format!("Equalizer: {error}"),true));
-                            gui.request_repaint_of(egui::ViewportId::ROOT);
-                        }
-                        Ok(())
-                    }
-                    Control::Configure(key, value) => {
-                        let result = CString::new(value).map_err(anyhow::Error::from).and_then(|value| {
-                            let property = CString::new(key)?;
-                            core.command_sync(&[c"set", &property, &value])
-                        });
-                        if let Err(error) = result { state.lock().unwrap().tool_notice = Some((format!("{key}: {error}"), true)); gui.request_repaint_of(egui::ViewportId::ROOT); }
-                        Ok(())
-                    }
-                    Control::Tool(id, tool) => {
-                        if id == load_id && snapshot.ready && !snapshot.precise_seeking {
-                            apply_tool(&core, id, tool, &state, &gui);
-                        }
-                        Ok(())
-                    }
-                    Control::Load(load) if load.id == load_id => {
-                        expected = None;
-                        precise = None;
-                        core.load(load).map(|entry| expected = Some((entry, load_id)))
-                    }
-                    Control::Load(_) => Ok(()),
-                    Control::BeginPrecise(id, at)
-                        if id.load == load_id && snapshot.ready && precise.is_none() =>
-                    {
-                        let mut current = state.lock().unwrap();
-                        if current.load_id != id.load {
-                            continue;
-                        }
-                        current.precise_seeking = true;
-                        precise = Some(PrecisePlayback::new(id, &current, at));
-                        drop(current);
-                        set_paused(&core, true)
-                    }
-                    Control::PreviewPrecise(id) => {
-                        let pending = preview.lock().unwrap().take_if(|(queued, _)| *queued == id);
-                        if let Some((seek, (_, at))) = precise.as_mut()
-                            .filter(|seek| seek.id == id).zip(pending)
-                        {
-                            seek.preview(at);
-                        }
-                        Ok(())
-                    }
-                    Control::FinishPrecise(id, commit) => {
-                        if let Some(seek) = precise.as_mut().filter(|seek| seek.id == id) {
-                            seek.finish(commit);
-                        }
-                        Ok(())
-                    }
-                    Control::Stop => {
-                        precise = None;
-                        run_control(&core, command, snapshot.ended)
-                    }
-                    Control::Toggle | Control::SetPaused(_) | Control::Seek(_) | Control::Frame(_)
-                        if precise.is_some() => Ok(()),
-                    command => run_control(&core, command, snapshot.ended),
-                };
-                if let Err(error) = result {
-                    playback_error(&state, load_id, error);
-                    gui.request_repaint_of(egui::ViewportId::ROOT);
-                }
-            }
-            recv(events) -> _ => {
-                let mut changed = false;
-                loop {
-                    // Each event's data belongs to mpv until the next call on this handle.
-                    let event = unsafe { &*(core.api.mpv_wait_event)(handle, 0.0) };
-                    if event.id == ffi::EVENT_NONE { break; }
-                    if event.id == ffi::EVENT_START_FILE && !event.data.is_null() {
-                        started = Some(unsafe { *event.data.cast::<i64>() });
-                        restarted = false;
-                        continue;
-                    }
-                    let file = expected.filter(|(entry, _)| match event.id {
-                        ffi::EVENT_END_FILE if !event.data.is_null() => {
-                            unsafe { (*event.data.cast::<ffi::EndFile>()).playlist_entry_id == *entry }
-                        }
-                        _ => started == Some(*entry),
-                    });
-                    // Reading a media property may need the core thread; never hold the UI state lock.
-                    let metadata = (file.is_some() && event.id == ffi::EVENT_FILE_LOADED)
-                        .then(|| (core.tracks(), core.chapters()));
-                    let position = (file.is_some() && event.id == ffi::EVENT_PLAYBACK_RESTART)
-                        .then(|| core.property("time-pos").and_then(|at| at.parse::<f64>().ok()))
-                        .flatten().filter(|at| at.is_finite());
-                    let mut current = state.lock().unwrap();
-                    let matches_file = file.is_some_and(|(_, id)| id == current.load_id);
-                    let seek = precise.as_mut().filter(|seek| seek.id.load == current.load_id);
-                    let previewing = seek.is_some();
-                    let mut finish = None;
-                    if matches_file {
-                        if let Some((tracks, chapters)) = metadata {
-                            current.tracks = tracks;
-                            current.chapters = chapters;
-                        }
-                        if event.id == ffi::EVENT_SEEK {
-                            if !previewing && restarted { current.seeks = current.seeks.wrapping_add(1); }
-                            restarted = false;
-                            if let Some(seek) = seek {
-                                seek.seeking();
-                            }
-                        } else if event.id == ffi::EVENT_PLAYBACK_RESTART {
-                            restarted = true;
-                            if !current.frame_ready {
-                                current.frame_ready = true;
-                                changed = true;
-                            }
-                            finish = seek.and_then(PrecisePlayback::restarted);
-                            if (!previewing || matches!(finish, Some(Target::Finish { .. })))
-                                && let Some(at) = position
-                            {
-                                current.position = at;
-                                current.confirmed_position = Some(at);
-                            }
-                        }
-                    }
-                    changed |= position.is_some() && matches_file;
-                    changed |= update_state(&core, &mut current, event, matches_file, restarted, previewing);
-                    if let Some(Target::Finish { paused, commit, .. }) = finish {
-                        let load = current.load_id;
-                        current.precise_seeking = false;
-                        current.paused = paused;
-                        if commit {
-                            current.ended = false;
-                        }
-                        precise = None;
-                        drop(current);
-                        if let Err(error) = set_paused(&core, paused) {
-                            playback_error(&state, load, error);
-                        }
-                        changed = true;
-                    }
-                }
-                if changed { gui.request_repaint_of(egui::ViewportId::ROOT); }
-            }
-        }
-        if let Some(seek) = &mut precise
-            && state.lock().unwrap().load_id == seek.id.load
-            && let Some(target) = seek.next_seek()
-            && let Err(error) = seek_exact(&core, target.position(), true)
-        {
-            playback_error(&state, seek.id.load, error);
-            precise = None;
-            gui.request_repaint_of(egui::ViewportId::ROOT);
-        }
-    }
-    unsafe { (core.api.mpv_set_wakeup_callback)(handle, None, std::ptr::null_mut()) };
-}
-
-fn playback_error(state: &Mutex<Playback>, load: u64, error: anyhow::Error) {
-    let mut current = state.lock().unwrap();
-    if current.load_id == load {
-        current.precise_seeking = false;
-        current.error = Some(format!("{error:#}"));
-    }
-}
-
-fn set_paused(core: &Core, paused: bool) -> Result<()> {
-    core.command_sync(&[c"set", c"pause", if paused { c"yes" } else { c"no" }])
-}
-
-fn seek_exact(core: &Core, position: f64, sync: bool) -> Result<()> {
-    let position = CString::new(format!("{:.3}", position.max(0.0)))?;
-    let args = [c"seek", position.as_c_str(), c"absolute+exact"];
-    if sync {
-        core.command_sync(&args)
-    } else {
-        core.command(&args, 0)
-    }
-}
-
-fn run_control(core: &Core, command: Control, ended: bool) -> Result<()> {
-    let restart = || {
-        core.command(&[c"seek", c"0", c"absolute"], 0)?;
-        core.command(&[c"set", c"pause", c"no"], 0)
-    };
-    match command {
-        Control::Toggle if ended => restart(),
-        Control::Toggle => core.command(&[c"cycle", c"pause"], 0),
-        Control::SetPaused(false) if ended => restart(),
-        Control::SetPaused(paused) => {
-            core.command(&[c"set", c"pause", if paused { c"yes" } else { c"no" }], 0)
-        }
-        Control::Seek(position) => seek_exact(core, position, false),
-        Control::Volume(volume) => {
-            let volume = CString::new(format!("{:.0}", volume.clamp(0.0, 100.0)))?;
-            core.command(&[c"set", c"volume", &volume], 0)
-        }
-        Control::AdjustVolume(amount) => {
-            let amount = CString::new(amount.to_string())?;
-            core.command(&[c"add", c"volume", &amount], 0)
-        }
-        Control::Mute => core.command(&[c"cycle", c"mute"], 0),
-        Control::Speed(speed) => {
-            let speed = CString::new(format!("{:.2}", stepped_speed(speed)))?;
-            core.command(&[c"set", c"speed", &speed], 0)
-        }
-        Control::Captions(visible) => core.command(
-            &[
-                c"set",
-                c"sub-visibility",
-                if visible { c"yes" } else { c"no" },
-            ],
-            0,
-        ),
-        Control::SubtitlePosition(position) => {
-            let position = CString::new(position.to_string())?;
-            core.command(&[c"set", c"sub-pos", &position], 0)
-        }
-        Control::Track(kind, id) => {
-            let value = CString::new(id.map_or_else(|| "no".into(), |id| id.to_string()))?;
-            let property = match kind {
-                TrackKind::Audio => c"aid",
-                TrackKind::Video => c"vid",
-                TrackKind::Subtitle => c"sid",
-            };
-            core.command(&[c"set", property, &value], 0)?;
-            if kind == TrackKind::Subtitle && id.is_some() {
-                core.command(&[c"set", c"sub-visibility", c"yes"], 0)?;
-            }
-            Ok(())
-        }
-        Control::Repeat(enabled) => core.command(
-            &[c"set", c"loop-file", if enabled { c"inf" } else { c"no" }],
-            0,
-        ),
-        Control::Frame(forward) => core.command(
-            &[if forward {
-                c"frame-step"
-            } else {
-                c"frame-back-step"
-            }],
-            0,
-        ),
-        Control::Stop => core.command_sync(&[c"stop"]),
-        Control::Load(_)
-        | Control::Tool(..)
-        | Control::Inspect(..)
-        | Control::Equalizer(_)
-        | Control::Configure(..)
-        | Control::BeginPrecise(..)
-        | Control::PreviewPrecise(_)
-        | Control::FinishPrecise(..)
-        | Control::Exit => Ok(()),
-    }
-}
-
-fn update_state(
-    core: &Core,
-    state: &mut Playback,
-    event: &ffi::Event,
-    matches_file: bool,
-    restarted: bool,
-    previewing: bool,
-) -> bool {
-    match event.id {
-        ffi::EVENT_FILE_LOADED if matches_file => state.ready = true,
-        ffi::EVENT_END_FILE if matches_file && !event.data.is_null() => {
-            let ended = unsafe { &*event.data.cast::<ffi::EndFile>() };
-            if ended.reason == 0 {
-                if !previewing {
-                    state.ended = true;
-                }
-            } else if ended.reason == 4 {
-                state.error = Some(format!("Playback stopped: {}", core.error(ended.error)));
-            }
-        }
-        ffi::EVENT_SHUTDOWN => state.error = Some("The playback engine stopped.".into()),
-        ffi::EVENT_PROPERTY_CHANGE if !event.data.is_null() => {
-            if !matches_file && !matches!(event.reply, 4 | 5 | 7 | 8) {
-                return false;
-            }
-            let property = unsafe { &*event.data.cast::<ffi::Property>() };
-            if property.data.is_null() {
-                return false;
-            }
-            if property.format == ffi::DOUBLE {
-                let value = unsafe { *property.data.cast::<f64>() };
-                if !value.is_finite() {
-                    return false;
-                }
-                match event.reply {
-                    1 if !previewing => {
-                        state.position = value;
-                        if restarted && state.ready {
-                            state.confirmed_position = Some(value);
-                        }
-                    }
-                    2 => state.duration = value.max(0.0),
-                    4 => state.volume = value,
-                    7 => state.speed = value,
-                    11 => state.video_aspect = (value > 0.0).then_some(value as f32),
-                    12 => state.video_rotated = value.rem_euclid(180.0) == 90.0,
-                    _ => return false,
-                }
-            } else if property.format == ffi::FLAG {
-                let value = unsafe { *property.data.cast::<i32>() != 0 };
-                match event.reply {
-                    3 => state.paused = value,
-                    5 => state.muted = value,
-                    6 if !previewing => state.ended = value,
-                    8 => state.captions = value,
-                    _ => return false,
-                }
-            } else if property.format == ffi::STRING {
-                let ptr = unsafe { *property.data.cast::<*const c_char>() };
-                let value = if ptr.is_null() {
-                    None
-                } else {
-                    unsafe { CStr::from_ptr(ptr) }
-                        .to_str()
-                        .ok()
-                        .and_then(|name| name.parse().ok())
-                };
-                match event.reply {
-                    9 => state.audio = value,
-                    10 => state.subtitle = value,
-                    13 => state.video_track = value,
-                    14 => state.secondary_subtitle = value,
-                    _ => return false,
-                }
-            } else {
-                return false;
-            }
-        }
-        _ => return false,
-    }
-    true
 }
 
 #[cfg(test)]
 mod tool_tests {
-    use super::*;
+    use super::{
+        ffi::{Event, Format, Value},
+        worker::run_control,
+        *,
+    };
     use std::{
         fs,
         process::Command,
         time::{Duration, Instant},
     };
+
+    #[test]
+    #[ignore = "requires libmpv and a yt-dlp fixture that reports a sign-in requirement"]
+    fn youtube_sign_in_reaches_player_state() -> Result<()> {
+        let link = crate::model::StreamLink::parse("https://www.youtube.com/watch?v=sPGzM3ktJVE")?;
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            link.youtube_embed_url().as_deref(),
+            Some("https://www.youtube.com/embed/sPGzM3ktJVE")
+        );
+        let core = Client::open()?;
+        let state = Arc::new(Mutex::new(Playback::default()));
+        let (commands, incoming) = unbounded();
+        let worker_state = state.clone();
+        let handle = thread::spawn(move || {
+            control_loop(
+                core,
+                incoming,
+                Default::default(),
+                worker_state,
+                Default::default(),
+            )
+        });
+        commands.send(Control::Load(Load {
+            video: Box::new(Video::from_stream(link)),
+            start: None,
+            paused: false,
+            id: 0,
+        }))?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let recognized = loop {
+            let playback = state.lock().unwrap().clone();
+            if playback.error.is_some() && playback.youtube_sign_in {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        commands.send(Control::Exit)?;
+        handle.join().unwrap();
+        ensure!(recognized, "player did not surface the sign-in requirement");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires libmpv and a video stream at MYTUBE_TEST_STREAM_URL"]
+    fn native_network_stream_decodes_video() -> Result<()> {
+        let link = crate::model::StreamLink::parse(&std::env::var("MYTUBE_TEST_STREAM_URL")?)?;
+        let core = Client::open()?;
+        core.command_sync(&[c"set", c"vo", c"null"])?;
+        core.command_sync(&[c"set", c"ao", c"null"])?;
+        let mut events = core.events()?;
+        let entry = core.load(Load {
+            video: Box::new(Video::from_stream(link)),
+            start: None,
+            paused: false,
+            id: 1,
+        })?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            match events.next(0.1) {
+                Event::PlaybackRestart => {
+                    ensure!(
+                        core.property("video-params/w").is_some(),
+                        "stream has no decoded video"
+                    );
+                    if std::env::var_os("MYTUBE_TEST_EXPECT_AUDIO").is_some() {
+                        ensure!(
+                            core.property("audio-params/samplerate").is_some(),
+                            "stream has no decoded audio"
+                        );
+                    }
+                    return Ok(());
+                }
+                Event::EndFile {
+                    entry: ended,
+                    reason: ffi::EndReason::Error(code),
+                } if ended == entry => {
+                    anyhow::bail!("stream playback failed: {}", core.error(code))
+                }
+                _ => {}
+            }
+        }
+        anyhow::bail!("stream did not begin playing")
+    }
 
     #[test]
     #[ignore = "requires the installed FFmpeg and libmpv runtime"]
@@ -1321,22 +814,48 @@ mod tool_tests {
             .arg(&clip)
             .status()?;
         ensure!(encoded.success(), "could not generate fixture");
-        let core = Core::open()?;
+        let core = Client::open()?;
         core.command_sync(&[c"set", c"vo", c"null"])?;
         core.command_sync(&[c"set", c"ao", c"null"])?;
+        let mut events = core.events()?;
+        assert!(core.events().is_err());
+        let wake = events.notifications();
+        events.observe(1, c"pause", Format::Flag);
         core.command_sync(&[c"set", c"pause", c"yes"])?;
         core.command_sync(&[
             c"loadfile",
             &CString::new(clip.as_os_str().as_encoded_bytes())?,
         ])?;
+        wake.recv_timeout(Duration::from_secs(5))
+            .context("libmpv did not notify its event reader")?;
         let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
+        let mut entry = None;
+        let mut restarted = false;
+        let mut paused = false;
+        while !(entry.is_some() && restarted && paused) {
             ensure!(Instant::now() < deadline, "fixture did not start");
-            let event = unsafe { &*(core.api.mpv_wait_event)(core.handle.as_ptr(), 0.05) };
-            if event.id == ffi::EVENT_PLAYBACK_RESTART {
-                break;
+            match events.next(0.05) {
+                Event::StartFile(id) => entry = Some(id),
+                Event::PlaybackRestart => restarted = true,
+                Event::Property {
+                    tag: 1,
+                    value: Value::Flag(true),
+                } => paused = true,
+                _ => {}
             }
         }
+        assert_eq!(
+            entry,
+            core.property("playlist/0/id")
+                .and_then(|id| id.parse().ok())
+        );
+        drop(events);
+        wake.try_iter().for_each(drop);
+        assert_eq!(
+            wake.try_recv(),
+            Err(crossbeam_channel::TryRecvError::Disconnected)
+        );
+        let mut events = core.events()?;
         for option in options::OPTIONS {
             assert!(
                 option.accepts(option.default),
@@ -1405,6 +924,15 @@ mod tool_tests {
         let image = dir.path().join("shot.png");
         core.tool(PlayerTool::Screenshot(image.clone(), false))?;
         assert!(fs::read(image)?.starts_with(b"\x89PNG\r\n\x1a\n"));
+        core.command_sync(&[c"stop"])?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            ensure!(Instant::now() < deadline, "fixture did not stop");
+            if let Event::EndFile { entry: ended, .. } = events.next(0.05) {
+                assert_eq!(Some(ended), entry);
+                break;
+            }
+        }
         Ok(())
     }
 }

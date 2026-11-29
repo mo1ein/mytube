@@ -42,8 +42,8 @@ impl Tools {
     }
 }
 
-fn locate(name: &str) -> Option<PathBuf> {
-    let key = name.to_uppercase();
+pub(crate) fn locate(name: &str) -> Option<PathBuf> {
+    let key = name.to_uppercase().replace('-', "_");
     if let Some(path) = crate::setting(&key).map(PathBuf::from) {
         return path.is_absolute().then_some(path).filter(|p| p.is_file());
     }
@@ -62,7 +62,11 @@ fn locate(name: &str) -> Option<PathBuf> {
         .and_then(Path::parent)
         .and_then(|contents| std::fs::read_to_string(contents.join("Resources/media-bin")).ok())
         .map(|path| PathBuf::from(path.trim()));
-    let folders = sibling.into_iter().chain(env::split_paths(&path));
+    let folders = sibling.into_iter();
+    #[cfg(target_os = "linux")]
+    let folders =
+        folders.chain(matches!(name, "yt-dlp" | "qjs").then(|| PathBuf::from("/usr/lib/mytube")));
+    let folders = folders.chain(env::split_paths(&path));
     #[cfg(target_os = "macos")]
     let folders = folders
         .chain(brew_bin)

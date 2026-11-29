@@ -1,4 +1,5 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+#![forbid(unsafe_code)]
 
 mod catalog;
 mod files;
@@ -56,18 +57,14 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     let service = service::Service::preload();
-    eframe::run_native(
-        "MyTube",
-        options,
-        Box::new(move |cc| {
-            Ok(Box::new(ui::Desktop::new(ui::MyTube::new(
-                &cc.egui_ctx,
-                cc.get_proc_address.clone(),
-                defer_window_size,
-                service(cc.egui_ctx.clone()),
-            ))))
-        }),
-    )
+    mytube_native::run_native("MyTube", options, move |ctx, loader| {
+        ui::Desktop::new(ui::MyTube::new(
+            ctx,
+            loader,
+            defer_window_size,
+            service(ctx.clone()),
+        ))
+    })
 }
 
 #[cfg(test)]

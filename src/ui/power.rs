@@ -65,26 +65,7 @@ fn capacity() -> Option<u8> {
 }
 
 #[cfg(windows)]
-fn capacity() -> Option<u8> {
-    #[repr(C)]
-    #[derive(Default)]
-    struct PowerStatus {
-        ac: u8,
-        flags: u8,
-        percent: u8,
-        saver: u8,
-        seconds: u32,
-        full: u32,
-    }
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetSystemPowerStatus(status: *mut PowerStatus) -> i32;
-    }
-    let mut status = PowerStatus::default();
-    // The OS writes the fixed-size SYSTEM_POWER_STATUS structure into this local value.
-    let ok = unsafe { GetSystemPowerStatus(&mut status) };
-    (ok != 0 && status.flags & 128 == 0 && status.percent <= 100).then_some(status.percent)
-}
+use mytube_native::battery_percent as capacity;
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 fn capacity() -> Option<u8> {

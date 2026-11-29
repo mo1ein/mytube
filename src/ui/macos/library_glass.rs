@@ -26,7 +26,7 @@ impl LibraryGlass {
         if enabled {
             // The backing view is a sibling of the transparent GL surface. The
             // GL surface still performs hit testing and draws every control.
-            let Some(parent) = (unsafe { root.superview() }) else {
+            let Some(parent) = super::parent_view(root) else {
                 return;
             };
             let glass = NSGlassEffectView::initWithFrame(

@@ -15,6 +15,7 @@ stage="$(mktemp -d "$output/deb-stage.XXXXXX")"
 chmod 755 "$stage"
 trap 'rm -r "$stage"' EXIT
 install -D -m 755 "$binary" "$stage/usr/bin/mytube"
+python3 packaging/stream-tools.py "linux-$arch" "$stage/usr/lib/mytube"
 install -D -m 644 packaging/linux/mytube.desktop "$stage/usr/share/applications/mytube.desktop"
 install -D -m 644 assets/mytube.png "$stage/usr/share/icons/hicolor/256x256/apps/mytube.png"
 install -D -m 644 assets/Inter-LICENSE.txt "$stage/usr/share/doc/mytube/copyright"
@@ -29,7 +30,7 @@ Section: video
 Priority: optional
 Architecture: $arch
 Maintainer: MyTube contributors
-Depends: libc6 (>= $glibc), libgcc-s1, libgl1, libegl1, libx11-6, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, mpv, libmpv2, ffmpeg, curl, ca-certificates, xdg-utils, zenity
+Depends: libc6 (>= $glibc), libgcc-s1, libgl1, libegl1, libx11-6, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, mpv, libmpv2, ffmpeg, python3 (>= 3.10), curl, ca-certificates, xdg-utils, zenity
 Recommends: xdg-desktop-portal
 Description: Desktop library for local videos
  Index, browse, organize, and play video files stored on local drives.

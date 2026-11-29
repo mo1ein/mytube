@@ -565,13 +565,60 @@ fn mounted_drives_are_default_sources_and_offline_mounts_keep_their_index() -> R
     assert!(!catalog::auto_scan(&database(temp.path())?)?);
 
     catalog::set_auto_scan(&db, true)?;
-    catalog::set_source(&db, &main, true)?;
-    catalog::register_drives(&mut db, &[main, external])?;
+    let drive = catalog::sources(&db, "sources")?
+        .into_iter()
+        .find(|s| s.path == main)
+        .unwrap();
+    catalog::remove_source(&db, drive.id, false)?;
+    let mounted = [main.clone(), external];
+    catalog::register_drives(&mut db, &mounted)?;
+    assert!(
+        catalog::sources(&db, "sources")?
+            .iter()
+            .all(|s| s.path != main)
+    );
+    assert!(
+        catalog::scan_sources(&db, None)?
+            .iter()
+            .all(|s| s.path != main)
+    );
+    let exclusions = catalog::sources(&db, "exclusions")?;
+    assert_eq!(exclusions.len(), 1);
+    assert_eq!(exclusions[0].path, main);
     scan(&mut db)?;
     assert_eq!(
         catalog::page(&mut db, &Filter::default(), 0, true)?.0,
         Some(2)
     );
+
+    catalog::remove_source(&db, exclusions[0].id, true)?;
+    catalog::register_drives(&mut db, &mounted)?;
+    assert!(
+        catalog::scan_sources(&db, None)?
+            .iter()
+            .any(|s| s.path == main && s.automatic)
+    );
+    Ok(())
+}
+
+#[test]
+fn older_overlapping_sources_migrate_and_can_be_added_back() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let db = database(temp.path())?;
+    let folder = temp.path().join("Videos");
+    catalog::set_source(&db, &folder, false)?;
+    db.execute("INSERT INTO exclusions(path) SELECT path FROM sources", [])?;
+    db.pragma_update(None, "user_version", 2)?;
+    catalog::initialize(&db)?;
+    assert!(catalog::sources(&db, "sources")?.is_empty());
+    assert_eq!(catalog::sources(&db, "exclusions")?[0].path, folder);
+
+    catalog::set_source(&db, &folder, false)?;
+    assert!(catalog::sources(&db, "exclusions")?.is_empty());
+    assert_eq!(catalog::scan_sources(&db, None)?[0].path, folder);
+    catalog::set_source(&db, &folder, true)?;
+    assert!(catalog::scan_sources(&db, None)?.is_empty());
+    assert_eq!(catalog::sources(&db, "exclusions")?.len(), 1);
     Ok(())
 }
 

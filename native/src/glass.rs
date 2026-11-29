@@ -4,6 +4,8 @@ use eframe::{
     glow::{self, HasContext},
 };
 
+use crate::graphics::CurrentGl;
+
 #[derive(Clone, Copy)]
 pub struct Glass {
     pub rect: Rect,
@@ -12,7 +14,7 @@ pub struct Glass {
     pub frosted: bool,
     /// Native SF Symbol for a circular media control.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    pub symbol: Option<&'static std::ffi::CStr>,
+    pub symbol: Option<&'static str>,
 }
 
 pub(super) struct GlassProgram {
@@ -110,15 +112,17 @@ void main() {
 "#;
 
 impl GlassProgram {
-    pub fn new(gl: &glow::Context) -> Result<Self> {
+    pub fn new(current: &CurrentGl<'_>) -> Result<Self> {
+        let gl = current.context();
         let header = if gl.version().is_embedded {
             "#version 300 es\nprecision highp float;\n"
         } else {
             "#version 150\n"
         };
+        // SAFETY: The token guarantees that the GL context is current.
         unsafe {
             let program = gl.create_program().map_err(|error| anyhow!(error))?;
-            let result = Self::link(gl, program, header)
+            let result = Self::link(current, program, header)
                 .and_then(|()| gl.create_vertex_array().map_err(|error| anyhow!(error)));
             match result {
                 Ok(vao) => Ok(Self {
@@ -137,7 +141,9 @@ impl GlassProgram {
         }
     }
 
-    fn link(gl: &glow::Context, program: glow::Program, header: &str) -> Result<()> {
+    fn link(current: &CurrentGl<'_>, program: glow::Program, header: &str) -> Result<()> {
+        let gl = current.context();
+        // SAFETY: new created the program on this same current context.
         unsafe {
             for (kind, source) in [
                 (glow::VERTEX_SHADER, VERTEX),
@@ -164,7 +170,7 @@ impl GlassProgram {
 
     pub fn draw(
         &self,
-        gl: &glow::Context,
+        current: &CurrentGl<'_>,
         info: &PaintCallbackInfo,
         glass: Glass,
         mask: super::VideoMask,
@@ -173,7 +179,7 @@ impl GlassProgram {
     ) {
         let edge = mask.corners(glass.rect);
         self.draw_region(
-            gl,
+            current,
             info,
             glass.rect,
             Material {
@@ -189,14 +195,14 @@ impl GlassProgram {
 
     pub fn draw_video(
         &self,
-        gl: &glow::Context,
+        current: &CurrentGl<'_>,
         info: &PaintCallbackInfo,
         mask: super::VideoMask,
         texture: glow::Texture,
         video: [i32; 4],
     ) {
         self.draw_region(
-            gl,
+            current,
             info,
             mask.frame,
             Material {
@@ -211,7 +217,7 @@ impl GlassProgram {
 
     fn draw_region(
         &self,
-        gl: &glow::Context,
+        current: &CurrentGl<'_>,
         info: &PaintCallbackInfo,
         rect: Rect,
         material: Material,
@@ -227,6 +233,9 @@ impl GlassProgram {
         let [x, y, width, height] = video;
         let center = rect.center();
         let half_size = rect.size() * (0.5 * scale);
+        let gl = current.context();
+        // SAFETY: The video renderer checks the context and owns the sampled
+        // texture, shader program and vertex array throughout this draw.
         unsafe {
             gl.viewport(x, y, width, height);
             gl.scissor(
@@ -270,7 +279,9 @@ impl GlassProgram {
         }
     }
 
-    pub fn delete(self, gl: &glow::Context) {
+    pub fn delete(self, current: &CurrentGl<'_>) {
+        let gl = current.context();
+        // SAFETY: The video renderer checks the current context against its owner.
         unsafe {
             gl.delete_vertex_array(self.vao);
             gl.delete_program(self.program);

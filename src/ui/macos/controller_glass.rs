@@ -7,26 +7,17 @@ use eframe::{
     egui::{self, Context, Rect, Ui, epaint::ClippedShape},
     egui_glow,
 };
-use objc2::{MainThreadMarker, MainThreadOnly, rc::Retained};
+use mytube_native::{
+    macos::{Capture, GlassView},
+    paint_callback,
+};
+use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::NSView;
+use std::cell::RefCell;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-
-unsafe extern "C" {
-    fn mytube_glass_create() -> *mut NSView;
-    fn mytube_glass_style(
-        view: &NSView,
-        radius: f64,
-        edge_radius: f64,
-        edges: u8,
-        opacity: f64,
-        symbol: *const std::ffi::c_char,
-    );
-    fn mytube_glass_begin(view: &NSView, width: i32, height: i32);
-    fn mytube_glass_end(view: &NSView);
-}
 
 #[derive(Default)]
 pub(in crate::ui) struct ControllerGlass {
@@ -37,7 +28,7 @@ pub(in crate::ui) struct ControllerGlass {
 
 #[derive(Default)]
 struct Overlay {
-    view: Option<Arc<MainThreadBound<Retained<NSView>>>>,
+    view: Option<Arc<MainThreadBound<GlassView>>>,
     previous: Vec<ClippedShape>,
     pixels: [i32; 2],
     painted: Arc<AtomicBool>,
@@ -45,7 +36,7 @@ struct Overlay {
 impl Drop for Overlay {
     fn drop(&mut self) {
         if let (Some(view), Some(mtm)) = (&self.view, MainThreadMarker::new()) {
-            view.get(mtm).removeFromSuperview();
+            view.get(mtm).view().removeFromSuperview();
         }
     }
 }
@@ -66,7 +57,7 @@ impl ControllerGlass {
                 .view
                 .as_ref()?
                 .get(MainThreadMarker::new()?)
-                .as_ref(),
+                .view(),
         )
     }
 
@@ -199,36 +190,25 @@ impl Overlay {
     ) {
         let (surface, corners) = material;
         let mtm = root.mtm();
-        let host = self.view.get_or_insert_with(|| {
-            let view =
-                unsafe { Retained::from_raw(mytube_glass_create()) }.expect("AppKit glass view");
-            Arc::new(MainThreadBound::new(view, mtm))
-        });
-        let view = host.get(mtm);
-        if unsafe { view.superview() }.as_deref() != Some(root) {
-            root.addSubview(view);
-        }
+        let host = self
+            .view
+            .get_or_insert_with(|| Arc::new(MainThreadBound::new(GlassView::new(mtm), mtm)));
+        let glass = host.get(mtm);
+        let view = glass.view();
+        super::attach_view(view, root);
         let viewport = ctx.viewport_rect();
         let frame = view_rect(root.bounds(), root.isFlipped(), viewport, rect);
         if view.frame() != frame {
             view.setFrame(frame);
         }
-        // AppKit's unflipped layer uses minY for the lower two corners.
-        let edges = u8::from(corners.sw > 0)
-            | (u8::from(corners.se > 0) << 1)
-            | (u8::from(corners.nw > 0) << 2)
-            | (u8::from(corners.ne > 0) << 3);
         let unit = frame.size.width / f64::from(rect.width());
-        unsafe {
-            mytube_glass_style(
-                view,
-                f64::from(surface.radius) * unit,
-                f64::from(corners.nw.max(corners.ne).max(corners.sw).max(corners.se)) * unit,
-                edges,
-                f64::from(surface.opacity),
-                surface.symbol.map_or(std::ptr::null(), |s| s.as_ptr()),
-            );
-        }
+        glass.style(
+            f64::from(surface.radius) * unit,
+            corners,
+            unit,
+            f64::from(surface.opacity),
+            surface.symbol,
+        );
         let scale = ctx.pixels_per_point();
         let pixels = [
             (rect.width() * scale).ceil() as i32,
@@ -246,8 +226,9 @@ impl Overlay {
         // Egui paints the original meshes and font atlas. A tightly sized framebuffer
         // at the bottom-left of the GL viewport supplies the native foreground layer.
         let offset = egui::vec2(0., viewport.height() - pixels[1] as f32 / scale);
-        let begin = Arc::clone(host);
-        let end = Arc::clone(host);
+        let capture = Arc::new(MainThreadBound::new(RefCell::new(None::<Capture>), mtm));
+        let begin = Arc::clone(&capture);
+        let host = Arc::clone(host);
         ctx.graphics_mut(|graphics| {
             let list = graphics.entry(layer);
             let callback = |f: egui_glow::CallbackFn| {
@@ -258,10 +239,11 @@ impl Overlay {
             };
             list.add(
                 rect,
-                callback(egui_glow::CallbackFn::new(move |_, _| {
+                callback(paint_callback(move |_, current| {
                     if let Some(mtm) = MainThreadMarker::new() {
-                        unsafe {
-                            mytube_glass_begin(begin.get(mtm), pixels[0], pixels[1]);
+                        let mut slot = begin.get(mtm).borrow_mut();
+                        if slot.is_none() {
+                            *slot = Capture::begin(current, pixels);
                         }
                     }
                 })),
@@ -273,13 +255,18 @@ impl Overlay {
             }
             list.add(
                 rect,
-                callback(egui_glow::CallbackFn::new(move |_, _| {
-                    if let Some(mtm) = MainThreadMarker::new() {
-                        unsafe {
-                            mytube_glass_end(end.get(mtm));
-                        }
-                        painted.store(true, Ordering::Release);
-                    }
+                callback(paint_callback(move |_, current| {
+                    let Some(mtm) = MainThreadMarker::new() else {
+                        return;
+                    };
+                    let Some(capture) = capture.get(mtm).borrow_mut().take() else {
+                        return;
+                    };
+                    let bitmap = capture.finish(current);
+                    let published = bitmap.is_some_and(|(data, width, height)| {
+                        host.get(mtm).publish(&data, width, height).is_some()
+                    });
+                    painted.store(published, Ordering::Release);
                 })),
             );
         });

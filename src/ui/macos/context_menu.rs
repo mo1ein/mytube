@@ -4,84 +4,18 @@ use std::{
 };
 
 use eframe::egui::{self, Response};
-use objc2::{
-    DefinedClass, MainThreadMarker, MainThreadOnly, available, define_class, msg_send,
-    rc::Retained, sel,
-};
-use objc2_app_kit::{
-    NSAppearance, NSAppearanceCustomization, NSAppearanceNameAccessibilityHighContrastAqua,
-    NSAppearanceNameAccessibilityHighContrastDarkAqua, NSAppearanceNameAqua,
-    NSAppearanceNameDarkAqua, NSImage, NSMenu, NSMenuItem, NSView,
-};
-use objc2_foundation::{NSObject, NSPoint, NSRect, NSString};
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use mytube_native::macos::{GlassButton, MenuTarget, menu_rate, on_main_run_loop, set_button_clip};
+use objc2::{MainThreadOnly, available, rc::Retained};
+use objc2_app_kit::{NSAppearanceCustomization, NSImage, NSMenu, NSMenuItem, NSView};
+use objc2_foundation::{NSPoint, NSRect, NSString};
 
-use crate::player::{Control, MAX_SPEED, MIN_SPEED, SPEED_STEP};
 use crate::ui::context_menu::{Item, PlayerAction};
 use crate::ui::theme::Icon;
-use crossbeam_channel::Sender;
 use std::rc::Rc;
 use std::task::Poll;
 
-define_class!(
-    #[unsafe(super = NSObject)]
-    #[name = "MyTubeContextMenuTarget"]
-    #[thread_kind = MainThreadOnly]
-    #[ivars = Cell<Option<usize>>]
-    struct MenuTarget;
-
-    impl MenuTarget {
-        #[unsafe(method(chooseItem:))]
-        fn choose(&self, sender: &NSMenuItem) {
-            self.ivars().set(usize::try_from(sender.tag()).ok());
-        }
-    }
-);
-
-impl MenuTarget {
-    fn new(mtm: MainThreadMarker) -> Retained<Self> {
-        let target = Self::alloc(mtm).set_ivars(Cell::new(None));
-        unsafe { msg_send![super(target), init] }
-    }
-}
-
-define_class!(
-    #[unsafe(super = NSObject)]
-    #[name = "MyTubeMenuPlaybackRateTarget"]
-    #[thread_kind = MainThreadOnly]
-    #[ivars = Sender<Control>]
-    struct RateTarget;
-
-    impl RateTarget {
-        #[unsafe(method(setPlaybackRate:))]
-        fn set_rate(&self, rate: f64) {
-            let _ = self.ivars().send(Control::Speed(rate));
-        }
-    }
-);
-
-unsafe extern "C" {
-    fn mytube_menu_rate_view(
-        rate: f64,
-        min: f64,
-        max: f64,
-        step: f64,
-        target: *const std::ffi::c_void,
-    ) -> *mut NSView;
-    fn mytube_catalog_button_create() -> *mut NSView;
-    fn mytube_catalog_button_update(
-        button: &NSView,
-        title: &NSString,
-        symbol: &NSString,
-        selected: bool,
-        hot: bool,
-        dark: bool,
-        strength: f64,
-    );
-}
-
 struct CatalogFace {
-    view: Retained<NSView>,
+    view: Retained<GlassButton>,
     state: Option<(String, &'static str, bool, bool, bool, u8)>,
     enabled: bool,
     dialog: bool,
@@ -107,13 +41,7 @@ impl MenuHost {
         if self.view.is_some() || !available!(macos = 26.0) {
             return;
         }
-        let Ok(handle) = frame.window_handle() else {
-            return;
-        };
-        if let RawWindowHandle::AppKit(handle) = handle.as_raw() {
-            // eframe owns the root view. Retain it for menus opened from this viewport.
-            self.view = unsafe { Retained::retain(handle.ns_view.cast::<NSView>().as_ptr()) };
-        }
+        self.view = super::frame_view(frame);
     }
 
     pub fn catalog_face(
@@ -138,6 +66,7 @@ impl MenuHost {
             None => "chevron.down",
             Some(Icon::Disk) => "externaldrive",
             Some(Icon::Folder) => "folder",
+            Some(Icon::External) => "arrow.up.right.square",
             Some(Icon::Refresh) => "arrow.clockwise",
             Some(Icon::Filter) => "slider.horizontal.3",
             Some(Icon::Plus) => "plus",
@@ -145,8 +74,7 @@ impl MenuHost {
         };
         let mut faces = self.faces.borrow_mut();
         let face = faces.entry(response.id).or_insert_with(|| {
-            let view = unsafe { Retained::from_raw(mytube_catalog_button_create()) }
-                .expect("native catalog button");
+            let view = GlassButton::catalog(root.mtm());
             root.addSubview(&view);
             CatalogFace {
                 view,
@@ -167,17 +95,14 @@ impl MenuHost {
         if !face.state.as_ref().is_some_and(|(text, m, s, h, d, g)| {
             text == title && (*m, *s, *h, *d, *g) == (symbol, selected, hot, dark, strength)
         }) {
-            unsafe {
-                mytube_catalog_button_update(
-                    &face.view,
-                    &NSString::from_str(title),
-                    &NSString::from_str(symbol),
-                    selected,
-                    hot,
-                    dark,
-                    f64::from(strength) / 100.,
-                )
-            };
+            face.view.catalog_style(
+                title,
+                symbol,
+                selected,
+                hot,
+                dark,
+                f64::from(strength) / 100.,
+            );
             face.state = Some((title.into(), symbol, selected, hot, dark, strength));
         }
         true
@@ -211,9 +136,7 @@ impl MenuHost {
                 root
             };
             face.view.setHidden(false);
-            if unsafe { face.view.superview() }.as_deref() != Some(parent) {
-                parent.addSubview(&face.view);
-            }
+            super::attach_view(&face.view, parent);
             let frame = super::settings_glass::view_rect(
                 root.bounds(),
                 root.isFlipped(),
@@ -255,9 +178,7 @@ impl MenuHost {
                 })
                 .collect::<Vec<_>>();
             if cuts != face.cuts {
-                unsafe {
-                    super::mytube_catalog_button_clip(&face.view, cuts.as_ptr(), cuts.len());
-                }
+                set_button_clip(&face.view, &cuts);
                 face.cuts = cuts;
             }
         }
@@ -295,19 +216,18 @@ fn menu<A: Copy>(
     for entry in items {
         let item = match entry {
             Item::PlaybackSpeed { current, commands } => {
-                let receiver = RateTarget::alloc(mtm).set_ivars(commands.clone());
-                let receiver: Retained<RateTarget> = unsafe { msg_send![super(receiver), init] };
-                // The custom view retains its receiver throughout AppKit menu tracking.
-                let view = unsafe {
-                    Retained::from_raw(mytube_menu_rate_view(
-                        *current,
-                        MIN_SPEED,
-                        MAX_SPEED,
-                        SPEED_STEP,
-                        Retained::as_ptr(&receiver).cast(),
-                    ))
-                }
-                .expect("native menu playback slider");
+                use crate::player::{Control, MAX_SPEED, MIN_SPEED, SPEED_STEP};
+
+                let commands = commands.clone();
+                let view = menu_rate(
+                    mtm,
+                    *current,
+                    MIN_SPEED..=MAX_SPEED,
+                    SPEED_STEP,
+                    move |rate| {
+                        let _ = commands.send(Control::Speed(rate));
+                    },
+                );
                 let item = NSMenuItem::new(mtm);
                 item.setTitle(&NSString::from_str("Playback speed"));
                 item.setView(Some(&view));
@@ -338,12 +258,7 @@ fn menu<A: Copy>(
             } => {
                 let item = NSMenuItem::new(mtm);
                 item.setTitle(&NSString::from_str(title));
-                // NSMenuItem's target is weak. The caller owns it until tracking ends.
-                unsafe {
-                    item.setAction(Some(sel!(chooseItem:)));
-                    item.setTarget(Some(target));
-                }
-                item.setTag(actions.len() as isize);
+                target.bind(&item, actions.len());
                 actions.push(*action);
                 item.setEnabled(*enabled);
                 if let Some(checked) = checked {
@@ -390,8 +305,7 @@ pub(in crate::ui) fn choose_at<A: Copy>(
     menu.popUpMenuPositioningItem_atLocation_inView(None, point, Some(view));
     response.ctx.request_repaint();
     target
-        .ivars()
-        .get()
+        .selected()
         .and_then(|index| actions.get(index).copied())
 }
 
@@ -402,15 +316,9 @@ fn menu_location(menu: &NSMenu, view: &NSView, response: &Response, point: egui:
     if response.ctx.system_theme() != Some(theme) {
         use crate::ui::control_bar::DisplayMaterial;
         let contrast = DisplayMaterial::system(&response.ctx) == DisplayMaterial::HighContrast;
-        let name = unsafe {
-            match (theme, contrast) {
-                (egui::Theme::Dark, true) => NSAppearanceNameAccessibilityHighContrastDarkAqua,
-                (egui::Theme::Light, true) => NSAppearanceNameAccessibilityHighContrastAqua,
-                (egui::Theme::Dark, false) => NSAppearanceNameDarkAqua,
-                (egui::Theme::Light, false) => NSAppearanceNameAqua,
-            }
-        };
-        menu.setAppearance(NSAppearance::appearanceNamed(name).as_deref());
+        menu.setAppearance(
+            super::native_appearance(theme == egui::Theme::Dark, contrast).as_deref(),
+        );
     }
     let viewport = response.ctx.viewport_rect();
     let pos = point - viewport.min;
@@ -450,19 +358,17 @@ impl PlayerMenu {
         let viewport = ctx.viewport_id();
         let popup = menu.clone();
         let host: Retained<NSView> = Retained::from(view);
-        let track = block2::RcBlock::new(move || {
+        on_main_run_loop(view.mtm(), move || {
             let Some(completion) = completion.upgrade() else {
                 return;
             };
             if host.window().is_some_and(|window| window.isVisible()) {
                 popup.popUpMenuPositioningItem_atLocation_inView(None, point, Some(&host));
             }
-            let action = target.ivars().get().and_then(|i| actions.get(i).copied());
+            let action = target.selected().and_then(|i| actions.get(i).copied());
             completion.set(Poll::Ready(action));
             ctx.request_repaint_of(viewport);
         });
-        // The block and its AppKit objects stay on the main thread.
-        unsafe { objc2_foundation::NSRunLoop::mainRunLoop().performBlock(&track) };
         Self { menu, result }
     }
 

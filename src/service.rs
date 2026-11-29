@@ -17,7 +17,7 @@ use crate::{
     catalog, files, media,
     model::{
         Appearance, Collection, CollectionTarget, ControlBarLayout, Filter, LibraryView, PAGE,
-        ProgressBarPosition, Source, Stamp, Video, video_ext,
+        ProgressBarPosition, Source, Stamp, StreamLink, Video, video_ext,
     },
     scan,
 };
@@ -26,6 +26,7 @@ use crate::{
 pub struct Settings {
     pub auto_scan: bool,
     pub sources: Vec<Source>,
+    pub streams: Vec<StreamLink>,
     pub exclusions: Vec<Source>,
     pub collections: Vec<Collection>,
     pub watch_later: std::collections::HashSet<i64>,
@@ -39,6 +40,8 @@ pub struct Settings {
 pub enum Action {
     AutoScan(bool),
     AddSource(PathBuf, bool),
+    SaveStream(StreamLink),
+    RemoveStream(StreamLink),
     RemoveSource(i64, bool),
     AddToCollection(CollectionTarget, Vec<i64>, Option<i64>),
     Member(i64, i64, bool),
@@ -601,6 +604,7 @@ fn settings(db: &Connection) -> Result<Settings> {
     Ok(Settings {
         auto_scan: catalog::auto_scan(db)?,
         sources: catalog::sources(db, "sources")?,
+        streams: catalog::stream_sources(db)?,
         exclusions: catalog::sources(db, "exclusions")?,
         collections: catalog::collections(db)?,
         watch_later: catalog::watch_later(db)?.into_iter().collect(),
@@ -643,6 +647,17 @@ fn action_loop(
                     let _guard = writes.lock().unwrap();
                     catalog::set_auto_scan(&db, enable)?;
                     update_sources(&db, &scan, &wake, &emit)?;
+                }
+                Action::SaveStream(link) => {
+                    db.execute(
+                        "INSERT OR IGNORE INTO stream_sources(url) VALUES(?)",
+                        [link.as_str()],
+                    )?;
+                    emit.send(Event::Settings(settings(&db)?));
+                }
+                Action::RemoveStream(link) => {
+                    db.execute("DELETE FROM stream_sources WHERE url=?", [link.as_str()])?;
+                    emit.send(Event::Settings(settings(&db)?));
                 }
                 Action::AddSource(path, exclusion) => {
                     let path = dunce::canonicalize(&path)
@@ -1533,6 +1548,51 @@ mod tests {
             assert_eq!(saved.progress_bar_style, Some(InterfaceTheme::Classic));
             assert_eq!(saved.glass_strength, 73);
             assert!(!saved.glass_osd);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stream_links_persist_reopen_and_remove_separately_from_scans() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let data = dir.path().to_path_buf();
+        let (path, lock) = prepare_at(&data)?;
+        let db = catalog::open(&path)?;
+        catalog::set_auto_scan(&db, false)?;
+        drop(lock);
+        let service = Service::start_with(Gui::default(), move || prepare_at(&data));
+        let link = StreamLink::parse(" https://example.com/live.m3u8?token=abc ")?;
+        assert_eq!(link.label(), "example.com/live.m3u8");
+        for bad in [
+            "video.mp4",
+            "file:///tmp/video.mp4",
+            "https://",
+            "edl://file",
+            "https://ex\nample.com",
+        ] {
+            assert!(StreamLink::parse(bad).is_err());
+        }
+        for (action, count) in [
+            (Action::SaveStream(link.clone()), 1),
+            (Action::SaveStream(link.clone()), 1),
+            (Action::RemoveStream(link.clone()), 0),
+        ] {
+            assert!(service.send(action));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match service.events.recv_deadline(deadline)? {
+                    Event::Settings(settings) if settings.streams.len() == count => break,
+                    Event::StartupFailed(message) | Event::Message(message, true) => {
+                        anyhow::bail!("{message}")
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(
+                catalog::stream_sources(&catalog::open(&path)?)?,
+                vec![link.clone(); count]
+            );
+            assert!(catalog::scan_sources(&db, None)?.is_empty());
         }
         Ok(())
     }

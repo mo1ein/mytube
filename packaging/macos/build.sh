@@ -9,7 +9,6 @@ version="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml)"
 mkdir -p "$bundle/MacOS" "$bundle/Resources"
 install -m 755 "$binary" "$bundle/MacOS/mytube"
 install -m 644 assets/*-LICENSE.txt packaging/macos/MyTube.icns "$bundle/Resources/"
-install -m 755 'packaging/macos/Install MyTube.command' "$output/Install MyTube.command"
 cat > "$bundle/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

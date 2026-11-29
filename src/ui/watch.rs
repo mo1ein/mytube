@@ -1,16 +1,14 @@
 use std::time::{Duration, Instant};
 
-use eframe::{
-    egui::{
-        self, Align, Align2, Color32, Context, Id, Layout, Pos2, Rect, Sense, Slider, Stroke, Ui,
-        ViewportCommand, pos2, vec2,
-    },
-    glow,
+use eframe::egui::{
+    self, Align, Align2, Color32, Context, Id, Layout, Pos2, Rect, Sense, Slider, Stroke, Ui,
+    ViewportCommand, pos2, vec2,
 };
 
 use crate::{
     model::{
-        Appearance, Collection, CollectionTarget, ControlBarLayout, ProgressBarPosition, Video,
+        Appearance, Collection, CollectionTarget, ControlBarLayout, ProgressBarPosition,
+        StreamLink, Video,
     },
     player::{Chapter, Control, GlProc, Glass, Playback, Session, TrackKind, VideoMask},
     service::{
@@ -194,11 +192,21 @@ pub struct Queue {
 }
 
 impl Queue {
-    pub fn for_video(browser: &library::Browser, video: Option<&Video>) -> Self {
-        let Some(index) = video.and_then(|v| browser.position(v.id)) else {
+    pub fn for_video(
+        browser: &library::Browser,
+        video: Option<&Video>,
+        streams: &[StreamLink],
+    ) -> Self {
+        let (index, total) = match video.and_then(|v| v.stream.as_ref()) {
+            Some(link) => (streams.iter().position(|item| item == link), streams.len()),
+            None => (
+                video.and_then(|v| browser.position(v.id)),
+                browser.total().unwrap_or_default(),
+            ),
+        };
+        let Some(index) = index else {
             return Self::default();
         };
-        let total = browser.total().unwrap_or_default();
         Self {
             first: (total > 0).then_some(0),
             previous: index.checked_sub(1),
@@ -219,6 +227,8 @@ pub struct Watch {
     loader: Option<GlProc>,
     session: Option<Session>,
     video: Option<Video>,
+    #[cfg(target_os = "macos")]
+    youtube_player: Option<mytube_native::macos::YouTubePlayer>,
     error: Option<String>,
     seeking: SeekBar,
     #[cfg(target_os = "macos")]
@@ -277,6 +287,8 @@ impl Watch {
             loader,
             session: None,
             video: None,
+            #[cfg(target_os = "macos")]
+            youtube_player: None,
             error: None,
             seeking: SeekBar::default(),
             #[cfg(target_os = "macos")]
@@ -715,6 +727,7 @@ impl Watch {
     pub fn open(&mut self, video: Video, mut start: Option<f64>, service: &Service) {
         #[cfg(target_os = "macos")]
         {
+            self.youtube_player = None;
             self.native_player_menu = None;
         }
         let previous = self.save_checkpoint(service, true);
@@ -739,8 +752,11 @@ impl Watch {
         }
         self.error = None;
         self.reveal_playlist_item = true;
+        if video.stream.is_some() {
+            self.chapters_tab = false;
+        }
         self.seeking.reset();
-        self.peek.reset();
+        self.cancel_preview(service);
         self.pointer_inside = false;
         self.reveal_controls();
         self.end_handled = false;
@@ -779,7 +795,7 @@ impl Watch {
         if let Some(session) = &self.session {
             session.load(video.clone(), start, self.prefs.pause_on_open);
         }
-        if self.prefs.record_history && self.session.is_some() {
+        if video.stream.is_none() && self.prefs.record_history && self.session.is_some() {
             service.send(Action::RecordPlay(video.id));
         }
         self.video = Some(video);
@@ -790,6 +806,7 @@ impl Watch {
         self.save_checkpoint(service, true);
         #[cfg(target_os = "macos")]
         {
+            self.youtube_player = None;
             self.now_playing = None;
             self.native_player_menu = None;
         }
@@ -812,7 +829,7 @@ impl Watch {
     }
 
     pub fn save_checkpoint(&mut self, service: &Service, flush: bool) -> Option<Option<f64>> {
-        let video = self.video.as_ref()?;
+        let video = self.video.as_ref().filter(|v| v.stream.is_none())?;
         let state = self.session.as_ref()?.state();
         if let Some(position) = self.checkpoint.update(&state, Instant::now(), flush) {
             service.save_position(video.thumbnail_key(), position);
@@ -838,16 +855,24 @@ impl Watch {
             self.now_playing = None;
             return None;
         };
+        let main_thread = objc2::MainThreadMarker::new()?;
         let now_playing = self
             .now_playing
-            .get_or_insert_with(|| NowPlaying::new(&self.ctx));
+            .get_or_insert_with(|| NowPlaying::new(&self.ctx, main_thread));
         let end = playback_end(video, &state);
         let rate = if state.paused || state.ended {
             0.0
         } else {
             state.speed
         };
-        now_playing.publish(&video.title, at.max(0.0), end, rate, state.ended, queue);
+        now_playing.publish(
+            &video.title,
+            at.max(0.0),
+            end,
+            rate,
+            state.ended,
+            (queue.previous.is_some(), queue.next.is_some()),
+        );
         let mut navigation = None;
         for action in now_playing.actions() {
             match action {
@@ -865,7 +890,7 @@ impl Watch {
         navigation
     }
 
-    pub fn shutdown(&mut self, gl: Option<&glow::Context>, service: &Service) {
+    pub fn shutdown(&mut self, gl: Option<&mytube_native::CurrentGl<'_>>, service: &Service) {
         self.save_checkpoint(service, true);
         if self.session.is_some() {
             service.flush_positions();
@@ -918,7 +943,9 @@ impl Watch {
         let hover = self.peek.take_request();
         self.seeking
             .precise
-            .request(self.video.as_ref(), |key| self.peek.cached(key))
+            .request(self.video.as_ref().filter(|v| v.stream.is_none()), |key| {
+                self.peek.cached(key)
+            })
             .or_else(|| {
                 if self.seeking.precise.gesture.is_some() {
                     None
@@ -979,7 +1006,8 @@ impl Watch {
         } else {
             video.media.duration.unwrap_or_default()
         };
-        if self.prefs.hover_previews
+        if video.stream.is_none()
+            && self.prefs.hover_previews
             && duration > 0.0
             && state.error.is_none()
             && self.prefetched_video != Some(key)
@@ -1010,7 +1038,7 @@ impl Watch {
         let Some(video) = self.video.clone() else {
             return;
         };
-        let queue = Queue::for_video(browser, Some(&video));
+        let queue = Queue::for_video(browser, Some(&video), &settings.streams);
         self.peek.set_cover(&video, thumbs.find(&video));
         let collections = &settings.collections;
         let mut state = self
@@ -1082,6 +1110,7 @@ impl Watch {
                                             browser,
                                             thumbs,
                                             video.id,
+                                            &settings.streams,
                                             layout.player.height(),
                                         );
                                     },
@@ -1119,6 +1148,7 @@ impl Watch {
                                             browser,
                                             thumbs,
                                             video.id,
+                                            &settings.streams,
                                             layout.player.height(),
                                         );
                                     });
@@ -1310,6 +1340,53 @@ impl Watch {
             .map_or(16.0 / 9.0, |video| state.display_aspect(video));
         let picture = video_picture(sized, aspect);
         let mask = self.video_mask(player);
+        if let Some(link) = self
+            .video
+            .as_ref()
+            .and_then(|video| video.stream.as_ref())
+            .filter(|link| link.is_youtube())
+            && let Some(error) = self.error.as_ref().or(state.error.as_ref())
+        {
+            #[cfg(target_os = "macos")]
+            self.controller_glass.hide();
+            let mut launch_error = None;
+            ui.painter()
+                .rect_filled(player, mask.radius, Color32::BLACK);
+            let area = Rect::from_center_size(player.center(), vec2(player.width(), 116.));
+            ui.scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(area)
+                    .layout(Layout::top_down(Align::Center)),
+                |ui| {
+                    let message = if state.youtube_sign_in && self.error.is_none() {
+                        "YouTube requires sign-in. Open this video in your browser to continue."
+                    } else {
+                        error
+                    };
+                    ui.label(text(message, 14., Color32::WHITE));
+                    ui.add_space(8.);
+                    if button(ui, "Open in browser", Some(Icon::External), Primary).clicked()
+                        && let Err(err) = webbrowser::open(link.as_str())
+                    {
+                        launch_error = Some(err.to_string());
+                    }
+                    #[cfg(target_os = "macos")]
+                    if !state.youtube_sign_in
+                        && let Some(embed) = link.youtube_embed_url()
+                        && button(ui, "Open YouTube player", Some(Icon::Play), OnVideo).clicked()
+                    {
+                        match mytube_native::macos::YouTubePlayer::open(&embed) {
+                            Ok(window) => self.youtube_player = Some(window),
+                            Err(err) => launch_error = Some(err.to_string()),
+                        }
+                    }
+                },
+            );
+            if launch_error.is_some() {
+                self.error = launch_error;
+            }
+            return;
+        }
         let visible_picture = picture.intersect(ui.clip_rect());
         let rect = if self.fullscreen { sized } else { picture };
         let mut bar = Bar {
@@ -1872,7 +1949,7 @@ impl Watch {
                     .then(|| control_bar::timeline_glass(layout, material, strip, 1.))
                     .flatten(),
                 glass_indicator.then(|| {
-                    material_button(indicator, if paused { c"play.fill" } else { c"pause.fill" })
+                    material_button(indicator, if paused { "play.fill" } else { "pause.fill" })
                 }),
             ],
             (top && show_controls).then_some(strip),
@@ -2140,6 +2217,7 @@ impl Watch {
         ui: &Ui,
         browser: &mut library::Browser,
         thumbs: &mut Thumbnails,
+        streams: &[StreamLink],
     ) {
         #[cfg(target_os = "macos")]
         if self.sidebars.playlist.is_none()
@@ -2175,7 +2253,7 @@ impl Watch {
                     0
                 },
             },
-            |ui| self.playlist_contents(ui, browser, thumbs, current_id),
+            |ui| self.playlist_contents(ui, browser, thumbs, current_id, streams),
         );
         #[cfg(target_os = "macos")]
         if open
@@ -2201,13 +2279,14 @@ impl Watch {
         browser: &mut library::Browser,
         thumbs: &mut Thumbnails,
         current_id: i64,
+        streams: &[StreamLink],
         height: f32,
     ) {
         ui.scope(|ui| {
             ui.set_width(ui.available_width());
             ui.set_max_height(height);
             theme::style_form(ui);
-            self.playlist_contents(ui, browser, thumbs, current_id);
+            self.playlist_contents(ui, browser, thumbs, current_id, streams);
         });
     }
 
@@ -2217,9 +2296,16 @@ impl Watch {
         browser: &mut library::Browser,
         thumbs: &mut Thumbnails,
         current_id: i64,
+        streams: &[StreamLink],
     ) {
+        let current_stream = self.video.as_ref().and_then(|video| video.stream.as_ref());
+        let playlist_title = if current_stream.is_some() {
+            "Saved streams"
+        } else {
+            "Playlist"
+        };
         ui.horizontal_wrapped(|ui| {
-            for (chapters, label) in [(false, "Playlist"), (true, "Chapters")] {
+            for (chapters, label) in [(false, playlist_title), (true, "Chapters")] {
                 let selected = self.chapters_tab == chapters;
                 let tab = if self.prefs.interface_theme.glass_ui() {
                     button(ui, label, None, if selected { Selected } else { Secondary })
@@ -2241,7 +2327,7 @@ impl Watch {
         });
         ui.add_space(4.);
         let list = egui::ScrollArea::vertical()
-            .id_salt(self.chapters_tab)
+            .id_salt((playlist_title, self.chapters_tab))
             .max_height(ui.available_height().max(1.));
         if self.chapters_tab {
             let state = self
@@ -2272,6 +2358,43 @@ impl Watch {
                         && let Some(session) = &self.session
                     {
                         self.seeking.seek(session, chapter.at, state.duration);
+                        self.playlist_open = false;
+                    }
+                }
+            });
+        } else if let Some(current) = current_stream {
+            let height = if self.prefs.compact_interface {
+                32.
+            } else {
+                40.
+            };
+            let list = if self.reveal_playlist_item
+                && let Some(index) = streams.iter().position(|link| link == current)
+            {
+                self.reveal_playlist_item = false;
+                list.vertical_scroll_offset(index as f32 * (height + ui.spacing().item_spacing.y))
+            } else {
+                list
+            };
+            list.show_rows(ui, height, streams.len(), |ui, visible| {
+                for index in visible {
+                    let link = &streams[index];
+                    let label = link.label();
+                    let selected = link == current;
+                    let row =
+                        sidebar_list_row(ui, &label, height, selected, true).on_hover_text(&label);
+                    let colors = theme::palette(ui);
+                    let rect = row.rect.shrink2(vec2(10., 0.));
+                    theme::cut(
+                        &ui.painter_at(rect),
+                        rect.left_center() + vec2(0., -8.),
+                        rect.width(),
+                        &label,
+                        theme::font(13.),
+                        colors.text,
+                    );
+                    if row.clicked() {
+                        self.request = Some(index);
                         self.playlist_open = false;
                     }
                 }
@@ -2417,7 +2540,7 @@ impl Watch {
                         Rect::from_center_size(center, vec2(64., 64.) * scale),
                         (32. * scale).ceil() as u8,
                         opacity,
-                        Some(if paused { c"pause.fill" } else { c"play.fill" }),
+                        Some(if paused { "pause.fill" } else { "play.fill" }),
                     );
                     let icon = if classic {
                         Icon::ClassicTransport(if paused { 32 } else { 0 })
@@ -2637,7 +2760,7 @@ impl Watch {
             };
             (point, time)
         });
-        if self.prefs.hover_previews {
+        if self.prefs.hover_previews && video.stream.is_none() {
             self.peek.show(
                 ui,
                 video,
@@ -2931,7 +3054,7 @@ impl Watch {
                             None,
                             Some(player),
                         );
-                        if self.prefs.hover_previews {
+                        if self.prefs.hover_previews && video.stream.is_none() {
                             self.peek.show(
                                 ui,
                                 video,
@@ -3723,6 +3846,9 @@ fn collection_button(
     collections: &[Collection],
     kind: theme::ButtonKind,
 ) -> bool {
+    if video.stream.is_some() {
+        return false;
+    }
     let response = icon_button(ui, "Add to Collection", Icon::Collection, kind);
     egui::Popup::menu(&response)
         .style(theme::menu_style(&response.ctx))
@@ -3863,6 +3989,13 @@ fn chapter_row(ui: &mut Ui, chapter: &Chapter, height: f32, current: bool) -> eg
 fn show_details(ui: &mut Ui, video: &Video, service: &Service, saved: bool) {
     let colors = theme::palette(ui);
     ui.add_space(8.0);
+    if let Some(link) = &video.stream {
+        ui.add(egui::Label::new(strong(&video.title, 22., colors.text)).wrap());
+        if button(ui, "Copy stream link", Some(Icon::Copy), Secondary).clicked() {
+            ui.ctx().copy_text(link.as_str().to_owned());
+        }
+        return;
+    }
     ui.allocate_ui_with_layout(
         vec2(ui.available_width(), 34.),
         Layout::right_to_left(Align::Min),
@@ -4646,7 +4779,7 @@ fn playlist_uses_the_page_background_and_eight_point_thumbnail_gaps() {
             ctx.set_theme(appearance);
             let draw = |ui: &mut Ui| {
                 ui.set_width(420.);
-                watch.page_playlist(ui, &mut browser, &mut Thumbnails::default(), 1, 500.);
+                watch.page_playlist(ui, &mut browser, &mut Thumbnails::default(), 1, &[], 500.);
             };
             let output = ctx.run_ui(Default::default(), draw);
             let mut artwork = Vec::new();
@@ -4669,6 +4802,65 @@ fn playlist_uses_the_page_background_and_eight_point_thumbnail_gaps() {
             }
             output.drop_without_applying_deltas();
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn saved_streams_queue_selects_links_and_sign_in_offers_the_browser() {
+    let ctx = Context::default();
+    theme::install(&ctx);
+    let service = Service::start_with(ctx.clone(), || anyhow::bail!("isolated stream playback"));
+    let mut watch = Watch::new(ctx.clone(), None);
+    let mut browser = library::Browser::default();
+    let streams = [
+        StreamLink::parse("https://www.youtube.com/watch?v=sPGzM3ktJVE&si=tracking").unwrap(),
+        StreamLink::parse("https://example.org/live.m3u8?token=signed").unwrap(),
+    ];
+    watch.video = Some(Video::from_stream(streams[0].clone()));
+    let queue = Queue::for_video(&browser, watch.video(), &streams);
+    assert_eq!((queue.previous, queue.next), (None, Some(1)));
+    let mut state = Playback::default();
+    state.error = Some("Playback failed".into());
+    for sign_in in [false, true] {
+        state.youtube_sign_in = sign_in;
+        let render = |watch: &mut Watch, browser: &mut library::Browser, events| {
+            ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    watch.player_surface(ui, &state, &queue, &service, &[], vec2(640., 360.));
+                    watch.page_playlist(ui, browser, &mut Thumbnails::default(), 0, &streams, 180.);
+                },
+            )
+        };
+        let output = render(&mut watch, &mut browser, vec![]);
+        let label = |name: &str| {
+            output.shapes.iter().find_map(|entry| match &entry.shape {
+                egui::Shape::Text(t) if t.galley.text() == name => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+        };
+        assert!(label("Open in browser").is_some());
+        assert_eq!(
+            label("Open YouTube player").is_some(),
+            cfg!(target_os = "macos") && !sign_in
+        );
+        assert!(label("Saved streams").is_some());
+        assert!(label("www.youtube.com/watch?v=sPGzM3ktJVE").is_some());
+        let second = label("example.org/live.m3u8").unwrap();
+        output.drop_without_applying_deltas();
+        render(
+            &mut watch,
+            &mut browser,
+            super::tests::click_at(second, egui::Modifiers::NONE),
+        )
+        .drop_without_applying_deltas();
+        assert_eq!(watch.take_request(), Some(1));
     }
 }
 

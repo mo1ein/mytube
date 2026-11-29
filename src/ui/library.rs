@@ -366,6 +366,9 @@ impl Thumbnails {
     }
 
     pub fn find(&mut self, video: &Video) -> Option<&TextureHandle> {
+        if video.stream.is_some() {
+            return None;
+        }
         if let Some((clock, image)) = self.images.get_mut(&video.thumbnail_key()) {
             *clock = self.clock;
             return image.as_ref();
@@ -383,6 +386,17 @@ impl Thumbnails {
         rect: Rect,
         video: &Video,
     ) -> bool {
+        if video.stream.is_some() {
+            artwork(
+                ui.painter(),
+                rect,
+                video,
+                None,
+                response.hovered() || response.has_focus(),
+                None,
+            );
+            return false;
+        }
         let image = self.find(video).cloned();
         let frame = self.hover.frame(response, rect, video);
         artwork(
@@ -514,6 +528,15 @@ pub fn card(
         theme::font(14.0),
         colors.text,
     );
+    if video.stream.is_some() {
+        return stream_caption(
+            ui,
+            response,
+            video,
+            pos2(left, footer + 20.),
+            rect.width() - 4.,
+        );
+    }
     let location = video
         .path
         .parent()
@@ -585,11 +608,12 @@ pub fn card(
     (response, play, over_timeline)
 }
 
-pub fn watch_later_button(
+pub fn artwork_action(
     ui: &mut Ui,
     card: &Response,
     list: bool,
     saved: bool,
+    icon: Icon,
     label: &str,
 ) -> bool {
     let rect = card.rect;
@@ -600,8 +624,8 @@ pub fn watch_later_button(
     };
     let center = pos2(right - 18.0, rect.top() + if list { 22.0 } else { 19.0 });
     let hit = Rect::from_center_size(center, vec2(30.0, 30.0));
-    let button = ui.interact(hit, card.id.with("watch_later"), Sense::click());
-    // The clock sits on video artwork and needs the same contrast in either theme.
+    let button = ui.interact(hit, card.id.with("artwork_action"), Sense::click());
+    // The action sits on video artwork and needs the same contrast in either theme.
     let ink = if saved {
         Color32::from_gray(18)
     } else {
@@ -624,7 +648,7 @@ pub fn watch_later_button(
             ui.painter()
                 .circle_stroke(center, 13.0, Stroke::new(1.0, Color32::WHITE));
         }
-        Icon::Clock.paint(ui.painter(), center, 17.0, ink);
+        icon.paint(ui.painter(), center, 17.0, ink);
     }
     button.on_hover_text(label).clicked()
 }
@@ -664,7 +688,11 @@ pub fn list_item(
     );
     let over_timeline = thumbs.preview_artwork(ui, &response, cover, video);
     let left = cover.max.x + 11.0;
-    let columns = if rect.width() > 600.0 { 310.0 } else { 0.0 };
+    let columns = if video.stream.is_none() && rect.width() > 600.0 {
+        310.0
+    } else {
+        0.0
+    };
     let title_width = rect.max.x - left - 12.0 - columns;
     theme::cut(
         painter,
@@ -674,6 +702,15 @@ pub fn list_item(
         theme::font(14.0),
         colors.text,
     );
+    if video.stream.is_some() {
+        return stream_caption(
+            ui,
+            response,
+            video,
+            pos2(left, rect.center().y + 3.),
+            title_width,
+        );
+    }
     let location = video
         .path
         .parent()
@@ -730,6 +767,36 @@ pub fn list_item(
         response.on_hover_text(video_tooltip(video, date.as_ref()))
     };
     (response, play, over_timeline)
+}
+
+fn stream_caption(
+    ui: &Ui,
+    response: Response,
+    video: &Video,
+    at: Pos2,
+    width: f32,
+) -> (Response, bool, bool) {
+    let kind = if video.stream.as_ref().is_some_and(|link| link.is_youtube()) {
+        "YouTube"
+    } else {
+        "Network stream"
+    };
+    theme::cut(
+        ui.painter(),
+        at,
+        width,
+        kind,
+        FontId::proportional(12.),
+        theme::palette(ui).muted,
+    );
+    let clicked = response.clicked();
+    (
+        response
+            .on_hover_text(&video.title)
+            .on_hover_cursor(egui::CursorIcon::PointingHand),
+        clicked,
+        false,
+    )
 }
 
 pub(super) fn created_date(video: &Video) -> Option<String> {
@@ -1102,6 +1169,7 @@ mod tests {
                 .unwrap()
         };
         let mut video = Video {
+            stream: None,
             id: 1,
             rev: 1,
             path: "video.mp4".into(),
