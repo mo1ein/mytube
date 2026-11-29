@@ -512,13 +512,8 @@ impl MyTube {
                         "Stop scanning this location"
                     };
                     if icon_button(ui, label, Icon::Close, Quiet).clicked() {
-                        if source.automatic {
-                            self.service
-                                .send(Action::AddSource(source.path.clone(), true));
-                        } else {
-                            self.service
-                                .send(Action::RemoveSource(source.id, exclusion));
-                        }
+                        self.service
+                            .send(Action::RemoveSource(source.id, exclusion));
                     }
                 });
             });

@@ -77,6 +77,18 @@ pub fn initialize(db: &Connection) -> Result<()> {
         tx.pragma_update(None, "user_version", 2)?;
         tx.commit()?;
     }
+    if version < 3 {
+        let tx = db.unchecked_transaction()?;
+        if tx.execute(
+            "DELETE FROM sources WHERE path IN (SELECT path FROM exclusions)",
+            [],
+        )? > 0
+        {
+            prune_orphans(&tx)?;
+        }
+        tx.pragma_update(None, "user_version", 3)?;
+        tx.commit()?;
+    }
     Ok(())
 }
 
@@ -237,7 +249,8 @@ pub fn register_drives(db: &mut Connection, drives: &[PathBuf]) -> Result<()> {
         let key = path_key(drive);
         if let Some(id) = tx
             .query_row(
-                "INSERT INTO sources(path) VALUES(?) ON CONFLICT DO NOTHING RETURNING id",
+                "INSERT INTO sources(path) SELECT ?1 WHERE NOT EXISTS
+                 (SELECT 1 FROM exclusions WHERE path=?1) ON CONFLICT DO NOTHING RETURNING id",
                 [&key],
                 |row| row.get::<_, i64>(0),
             )
@@ -256,31 +269,40 @@ pub fn register_drives(db: &mut Connection, drives: &[PathBuf]) -> Result<()> {
 }
 
 pub fn set_source(db: &Connection, path: &Path, exclusion: bool) -> Result<()> {
-    let sql = if exclusion {
-        "INSERT OR IGNORE INTO exclusions(path) VALUES(?)"
+    let tx = db.unchecked_transaction()?;
+    let key = path_key(path);
+    if exclusion {
+        tx.execute("INSERT OR IGNORE INTO exclusions(path) VALUES(?)", [&key])?;
+        if tx.execute("DELETE FROM sources WHERE path=?", [&key])? > 0 {
+            prune_orphans(&tx)?;
+        }
     } else {
-        "INSERT OR IGNORE INTO sources(path) VALUES(?)"
-    };
-    db.execute(sql, [path_key(path)])?;
-    if !exclusion {
-        db.execute(
+        tx.execute("DELETE FROM exclusions WHERE path=?", [&key])?;
+        tx.execute("INSERT OR IGNORE INTO sources(path) VALUES(?)", [&key])?;
+        tx.execute(
             "DELETE FROM automatic_drives WHERE source=(SELECT id FROM sources WHERE path=?)",
-            [path_key(path)],
+            [&key],
         )?;
     }
+    tx.commit()?;
     Ok(())
 }
 
 pub fn remove_source(db: &Connection, id: i64, exclusion: bool) -> Result<()> {
-    let sql = if exclusion {
-        "DELETE FROM exclusions WHERE id=?"
+    let tx = db.unchecked_transaction()?;
+    if exclusion {
+        tx.execute("DELETE FROM exclusions WHERE id=?", [id])?;
     } else {
-        "DELETE FROM sources WHERE id=?"
-    };
-    db.execute(sql, [id])?;
-    if !exclusion {
-        prune_orphans(db)?;
+        // Remember dismissed drives so rediscovery cannot re-add them.
+        tx.execute(
+            "INSERT OR IGNORE INTO exclusions(path) SELECT s.path FROM sources s
+             JOIN automatic_drives a ON a.source=s.id WHERE s.id=?",
+            [id],
+        )?;
+        tx.execute("DELETE FROM sources WHERE id=?", [id])?;
+        prune_orphans(&tx)?;
     }
+    tx.commit()?;
     Ok(())
 }
 
