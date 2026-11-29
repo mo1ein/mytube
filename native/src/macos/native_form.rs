@@ -659,8 +659,8 @@ impl RowView {
                 if kind == "heading" {
                     field.setFont(Some(&font(13., true)));
                     if objc2::available!(macos = 26.0) {
-                        // SAFETY: This role is available on macOS 26 and later.
-                        field.setAccessibilityRole(Some(unsafe { NSAccessibilityHeadingRole }));
+                        // Use the role value so builds with older AppKit SDKs can link.
+                        field.setAccessibilityRole(Some(objc2_foundation::ns_string!("AXHeading")));
                     }
                 } else {
                     field.setSelectable(true);
