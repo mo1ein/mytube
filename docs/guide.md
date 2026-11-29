@@ -44,7 +44,7 @@ To find *Houdini* among those results, open **Filters**, enter `Houdini` in **Fi
 
 ![Copying Houdini into the Music videos folder in Liquid Glass Dark](media/film-and-music/copy-files-liquid-glass.gif)
 
-Choose **Delete… → Move to Trash** for recoverable removal. **Delete Permanently** asks for a separate confirmation. To find a video on disk, right-click it and choose **Open containing folder**.
+Choose **Delete…**, review the selected files, and click **Delete**. Then choose **Move to Trash** to keep the option to restore them, or **Delete permanently** to erase them from disk. You can cancel at either step. To find a video on disk, right-click it and choose **Open containing folder**.
 
 ## Watch and seek
 

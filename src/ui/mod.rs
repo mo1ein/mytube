@@ -4378,34 +4378,104 @@ mod tests {
         show(&mut app, vec![]).0.drop_without_applying_deltas();
         expect_focus(show(&mut app, vec![]), "Cancel");
         for (input, modifiers, label) in [
-            (Key::Tab, Modifiers::NONE, "Delete Permanently"),
+            (Key::Tab, Modifiers::NONE, "Delete"),
             (Key::Tab, Modifiers::SHIFT, "Cancel"),
-            (Key::ArrowLeft, Modifiers::NONE, "Move to Trash"),
-            (Key::ArrowRight, Modifiers::NONE, "Cancel"),
-            (Key::ArrowRight, Modifiers::NONE, "Delete Permanently"),
+            (Key::ArrowLeft, Modifiers::NONE, "Delete"),
         ] {
             expect_focus(show(&mut app, vec![key(input, modifiers)]), label);
         }
         show(&mut app, vec![key(Key::Enter, Modifiers::NONE)])
             .0
             .drop_without_applying_deltas();
-        assert!(matches!(
-            app.dialog,
-            Some(Dialog::ConfirmPermanentDelete(_))
-        ));
+        assert!(matches!(app.dialog, Some(Dialog::ChooseDeleteMode(_))));
         assert!(app.file_job.is_none());
 
         show(&mut app, vec![]).0.drop_without_applying_deltas();
         expect_focus(show(&mut app, vec![]), "Cancel");
         expect_focus(
             show(&mut app, vec![key(Key::ArrowRight, Modifiers::NONE)]),
-            "Delete Permanently",
+            "Move to Trash",
+        );
+        expect_focus(
+            show(&mut app, vec![key(Key::ArrowRight, Modifiers::NONE)]),
+            "Delete permanently",
         );
         show(&mut app, vec![key(Key::Enter, Modifiers::NONE)])
             .0
             .drop_without_applying_deltas();
         assert!(app.dialog.is_none());
         assert!(app.file_job.is_some());
+    }
+
+    #[test]
+    fn bulk_delete_keeps_actions_visible_and_trashes_only_after_confirmation() {
+        let ctx = Context::default();
+        let (_hold, startup) = std::sync::mpsc::channel::<()>();
+        let service = Service::start_with(ctx.clone(), move || {
+            let _ = startup.recv();
+            anyhow::bail!("no test library")
+        });
+        let mut app = MyTube::new(&ctx, None, false, service);
+        let videos: Vec<_> = (1..=50).map(catalog_video).collect();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, crate::MIN_WINDOW_SIZE.into());
+        let draw = |app: &mut MyTube, events| {
+            let mut input = catalog_input(events);
+            input.screen_rect = Some(screen);
+            ctx.run_ui(input, |ui| app.show_dialog(ui.ctx(), &Progress::default()))
+        };
+        let bounds = |output: &egui::FullOutput, label: &str| {
+            output.shapes.iter().find_map(|entry| match &entry.shape {
+                egui::Shape::Text(shape) if shape.galley.text() == label => {
+                    Some(shape.visual_bounding_rect())
+                }
+                _ => None,
+            })
+        };
+        for (first, second) in [
+            ("Cancel", None),
+            ("Delete", Some("Cancel")),
+            ("Delete", Some("Move to Trash")),
+        ] {
+            app.dialog = Some(Dialog::Delete(videos.clone()));
+            draw(&mut app, vec![]).drop_without_applying_deltas();
+            let output = draw(&mut app, vec![]);
+            let file = bounds(&output, "1.mp4").unwrap();
+            let folder = bounds(&output, "videos").unwrap();
+            let cancel = bounds(&output, "Cancel").unwrap();
+            let delete = bounds(&output, "Delete").unwrap();
+            assert!(bounds(&output, "Delete 50 videos?").unwrap().bottom() < file.top());
+            assert!(file.bottom() <= folder.top() && folder.bottom() < cancel.top());
+            assert!(cancel.right() < delete.left() && screen.contains_rect(delete));
+            assert!(bounds(&output, "Move to Trash").is_none());
+            assert!(bounds(&output, "Delete permanently").is_none());
+            let position = bounds(&output, first).unwrap().center();
+            output.drop_without_applying_deltas();
+            draw(&mut app, click_at(position, Modifiers::NONE)).drop_without_applying_deltas();
+            assert!(app.file_job.is_none());
+            if let Some(action) = second {
+                assert!(
+                    matches!(app.dialog, Some(Dialog::ChooseDeleteMode(ref items)) if items.len() == videos.len())
+                );
+                draw(&mut app, vec![]).drop_without_applying_deltas();
+                let output = draw(&mut app, vec![]);
+                let trash = bounds(&output, "Move to Trash").unwrap();
+                let permanent = bounds(&output, "Delete permanently").unwrap();
+                assert!(bounds(&output, "Cancel").unwrap().right() < trash.left());
+                assert!(trash.right() < permanent.left() && screen.contains_rect(permanent));
+                let choice = bounds(&output, action).unwrap().center();
+                output.drop_without_applying_deltas();
+                // The second click of a double-click on the first Delete must not erase files.
+                draw(&mut app, click_at(position, Modifiers::NONE)).drop_without_applying_deltas();
+                assert!(matches!(app.dialog, Some(Dialog::ChooseDeleteMode(_))));
+                assert!(app.file_job.is_none());
+                draw(&mut app, click_at(choice, Modifiers::NONE)).drop_without_applying_deltas();
+            }
+            assert!(app.dialog.is_none());
+            assert_eq!(
+                app.file_job.as_ref().map(|job| job.total),
+                (second == Some("Move to Trash")).then_some(videos.len())
+            );
+        }
     }
 
     #[test]

@@ -24,7 +24,7 @@ pub enum Dialog {
     Collection(String, Vec<i64>),
     Filters(Box<FilterDraft>),
     Delete(Vec<Video>),
-    ConfirmPermanentDelete(Vec<Video>),
+    ChooseDeleteMode(Vec<Video>),
     ResolveFiles(u64, FileIntent, usize),
     FileErrors,
     Media,
@@ -156,7 +156,7 @@ impl MyTube {
             Dialog::Collection(..) => "new_collection",
             Dialog::Filters(_) => "filters",
             Dialog::Delete(_) => "delete",
-            Dialog::ConfirmPermanentDelete(_) => "confirm_permanent_delete",
+            Dialog::ChooseDeleteMode(_) => "choose_delete_mode",
             Dialog::ResolveFiles(..) => "load_file_selection",
             Dialog::FileErrors => "file_errors",
             Dialog::Media => "media_setup",
@@ -220,7 +220,7 @@ impl MyTube {
                     Dialog::Collection(name, videos) => self.collection_dialog(ui, name, videos),
                     Dialog::Filters(filter) => self.filter_dialog(ui, filter),
                     Dialog::Delete(videos) => self.delete_dialog(ui, videos, false),
-                    Dialog::ConfirmPermanentDelete(videos) => self.delete_dialog(ui, videos, true),
+                    Dialog::ChooseDeleteMode(videos) => self.delete_dialog(ui, videos, true),
                     Dialog::ResolveFiles(_, _, count) => {
                         title(
                             ui,
@@ -869,7 +869,7 @@ impl MyTube {
         })
     }
 
-    fn delete_dialog(&mut self, ui: &mut Ui, videos: &mut Vec<Video>, permanent: bool) -> bool {
+    fn delete_dialog(&mut self, ui: &mut Ui, videos: &mut Vec<Video>, choosing_mode: bool) -> bool {
         let (forward, backward) = ui.input_mut(|input| {
             let backward = input.count_and_consume_key(Modifiers::SHIFT, Key::Tab)
                 + input.count_and_consume_key(Modifiers::NONE, Key::ArrowLeft);
@@ -895,61 +895,64 @@ impl MyTube {
         }
         let direction = forward as isize - backward as isize;
         let subject = if videos.len() == 1 {
-            "video".to_owned()
+            "this video".to_owned()
         } else {
             format!("{} videos", videos.len())
         };
-        let heading = if permanent {
-            format!("Permanently delete {subject}?")
-        } else {
-            format!("Delete {subject}?")
-        };
-        title(
-            ui,
-            &heading,
-            if permanent {
-                "The selected files will be erased from disk. This cannot be undone."
-            } else {
-                "Files moved to Trash can be restored."
-            },
-        );
-        file_list(ui, videos);
-        ui.add_space(5.0);
-        right(ui, |ui| {
-            let trash =
-                (!permanent).then(|| button(ui, "Move to Trash", Some(Icon::Trash), Primary));
-            let delete = button(
+        if choosing_mode {
+            title(
                 ui,
-                "Delete Permanently",
-                permanent.then_some(Icon::Trash),
-                Danger,
+                "Move to Trash or delete permanently?",
+                "Files in Trash can be restored. Permanent deletion can’t be undone.",
             );
-            let cancel = button(ui, "Cancel", None, Secondary);
-            let buttons: &[&egui::Response] = if let Some(trash) = &trash {
-                &[&cancel, &delete, trash]
+        } else {
+            ui.label(strong(
+                format!("Delete {subject}?"),
+                22.0,
+                theme::palette(ui).text,
+            ));
+            ui.add_space(8.0);
+        }
+        delete_selection(ui, videos);
+        ui.add_space(12.0);
+        let (cancel, trash, delete) = right(ui, |ui| {
+            let delete = if choosing_mode {
+                button(ui, "Delete permanently", None, Danger)
             } else {
-                &[&cancel, &delete]
+                button(ui, "Delete", None, Primary)
             };
-            let focused = buttons.iter().position(|button| button.has_focus());
-            if direction != 0 || focused.is_none() {
-                let next = (focused.unwrap_or(0) as isize + direction)
-                    .rem_euclid(buttons.len() as isize) as usize;
-                buttons[next].request_focus();
-                ui.ctx().request_repaint();
-            }
-
-            if trash.as_ref().is_some_and(egui::Response::clicked) {
-                return self.start_file_job(videos, Operation::Delete(DeleteMode::Trash));
-            }
-            if delete.clicked() {
-                if permanent {
-                    return self.start_file_job(videos, Operation::Delete(DeleteMode::Permanent));
+            let trash =
+                choosing_mode.then(|| button(ui, "Move to Trash", Some(Icon::Trash), Primary));
+            (button(ui, "Cancel", None, Secondary), trash, delete)
+        });
+        // Tab and arrow keys follow the visual order. Both stages open on Cancel.
+        let buttons: &[&egui::Response] = if let Some(trash) = &trash {
+            &[&cancel, trash, &delete]
+        } else {
+            &[&cancel, &delete]
+        };
+        let focused = buttons.iter().position(|button| button.has_focus());
+        if direction != 0 || focused.is_none() {
+            let next = (focused.unwrap_or(0) as isize + direction)
+                .rem_euclid(buttons.len() as isize) as usize;
+            buttons[next].request_focus();
+            ui.ctx().request_repaint();
+        }
+        if delete.clicked() {
+            if choosing_mode {
+                // Both stages place Delete on the right. Require a separate click to confirm.
+                if delete.double_clicked() || delete.triple_clicked() {
+                    return false;
                 }
-                self.dialog = Some(Dialog::ConfirmPermanentDelete(std::mem::take(videos)));
-                return true;
+                return self.start_file_job(videos, Operation::Delete(DeleteMode::Permanent));
             }
-            cancel.clicked()
-        })
+            self.dialog = Some(Dialog::ChooseDeleteMode(std::mem::take(videos)));
+            return true;
+        }
+        if trash.is_some_and(|button| button.clicked()) {
+            return self.start_file_job(videos, Operation::Delete(DeleteMode::Trash));
+        }
+        cancel.clicked()
     }
 
     fn file_errors_dialog(&self, ui: &mut Ui) -> bool {
@@ -998,6 +1001,56 @@ impl MyTube {
         ui.add_space(9.0);
         right(ui, |ui| button(ui, "Done", None, Primary).clicked())
     }
+}
+
+fn delete_selection(ui: &mut Ui, videos: &[Video]) {
+    let colors = theme::palette(ui);
+    theme::layer(theme::control_fill(ui, colors.well), 12, 8)
+        .corner_radius(10)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ScrollArea::vertical().max_height(148.0).show_rows(
+                ui,
+                42.0,
+                videos.len(),
+                |ui, range| {
+                    for video in &videos[range] {
+                        ui.allocate_ui_with_layout(
+                            vec2(ui.available_width(), 42.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                let (rect, _) =
+                                    ui.allocate_exact_size(vec2(24., 24.), Sense::hover());
+                                Icon::Film.paint(ui.painter(), rect.center(), 18., colors.muted);
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 1.;
+                                    ui.add(
+                                        egui::Label::new(strong(
+                                            library::folder_label(&video.path),
+                                            14.,
+                                            colors.text,
+                                        ))
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(video.path.to_string_lossy());
+                                    if let Some(folder) = video.path.parent() {
+                                        ui.add(
+                                            egui::Label::new(text(
+                                                folder.to_string_lossy(),
+                                                12.,
+                                                colors.muted,
+                                            ))
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(folder.to_string_lossy());
+                                    }
+                                });
+                            },
+                        );
+                    }
+                },
+            );
+        });
 }
 
 fn file_list(ui: &mut Ui, videos: &[Video]) {

@@ -39,8 +39,8 @@ impl Palette {
         active: Color32::from_gray(39),
         on_primary: Color32::from_gray(15),
         primary_hover: Color32::from_gray(217),
-        danger_fill: Color32::from_rgb(110, 46, 49),
-        danger_hover: Color32::from_rgb(137, 55, 60),
+        danger_fill: Color32::from_rgb(82, 35, 39),
+        danger_hover: Color32::from_rgb(110, 46, 49),
     };
 
     pub const LIGHT: Self = Self {
@@ -1597,7 +1597,7 @@ fn control(
             } else {
                 colors.danger_fill
             },
-            colors.text,
+            danger_text(ui),
         ),
         ButtonKind::NavActive => (if hot { colors.hover } else { colors.active }, colors.text),
         ButtonKind::Selected if !ui.visuals().dark_mode => (colors.accent, colors.on_primary),
