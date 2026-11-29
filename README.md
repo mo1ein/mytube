@@ -17,7 +17,7 @@
 ## Features
 
 - Play local videos at source quality with [mpv](https://mpv.io/) and resume where you left off.
-- Save a YouTube video or network stream from **Add source → Add stream link**. Your saved links appear under **Streams** in the sidebar.
+- Watch YouTube videos, direct video links, HLS playlists, and RTSP or RTMP streams from **Add source → Add stream link**. Open **Streams** in the sidebar to search and replay saved links, or switch streams from the player’s playlist.
 - Search across folders and drives, filter by resolution or duration, and hover over thumbnails to preview clips.
 - Pull up on the timeline to find a shot in the filmstrip, or jump straight to an embedded chapter.
 - Save videos to Watch Later, organize them into collections, and revisit recent plays with optional local history.
