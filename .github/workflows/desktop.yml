@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
     tags: ['v*']
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
   pull_request:
   workflow_dispatch:
     inputs:
@@ -14,6 +17,10 @@ on:
 
 permissions:
   contents: read
+
+concurrency:
+  group: desktop-${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch')) && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch') }}
 
 env:
   RELEASE_TAG: ${{ inputs.release_tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
@@ -27,7 +34,7 @@ jobs:
           - os: ubuntu-24.04
             artifact: mytube-linux-x64
           - os: macos-26
-            artifact: mytube-macos-26-arm64
+            artifact: mytube-macos-arm64
           - os: macos-15
             artifact: mytube-macos-arm64
           - os: windows-2025
@@ -42,6 +49,11 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --component rustfmt --component clippy
           rustup default stable
+      - name: Cache Cargo dependencies and compiled crates
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.os }}
+          cache-bin: false
       - name: Read release version
         shell: bash
         env:
@@ -61,13 +73,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libegl1-mesa-dev libgl1-mesa-dev libxkbcommon-dev libx11-dev libwayland-dev ffmpeg
       - name: Check formatting
-        run: cargo fmt --check
+        if: runner.os == 'Linux'
+        run: cargo fmt --all --check
       - name: Run Clippy
-        run: cargo clippy --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test
-        run: cargo test --locked
+        run: cargo test --workspace --locked
       - name: Build desktop binary
-        if: runner.os != 'Windows'
+        if: runner.os != 'Windows' && matrix.os != 'macos-26'
         run: cargo build --release --locked
       - name: Build Windows desktop binary with the static C runtime
         if: runner.os == 'Windows'
@@ -97,52 +110,76 @@ jobs:
           sh "$RUNNER_TEMP/install-mytube.sh" <<< 'Y'
           for tool in ffmpeg ffprobe curl xdg-open zenity; do command -v "$tool"; done
           cargo test --locked native_tools_apply_to_decoded_video -- --ignored
+          if [[ -f tests/stream-playback.py ]]; then
+            /usr/lib/mytube/yt-dlp --version
+            /usr/lib/mytube/qjs -e '1'
+            python3 tests/stream-playback.py
+          fi
           test -x /usr/bin/mytube
           mkdir -p "$RUNNER_TEMP/mytube-empty"
           export MYTUBE_DATA_DIR="$RUNNER_TEMP/mytube-smoke"
           export MYTUBE_SCAN_ROOTS="$RUNNER_TEMP/mytube-empty"
           timeout 12 xvfb-run -a mytube || test "$?" = 124
           test -s "$MYTUBE_DATA_DIR/library.sqlite3"
-      - name: Build macOS installers
-        if: runner.os == 'macOS'
+      - name: Build Apple silicon DMG
+        if: matrix.os == 'macos-15'
         run: |
           brew install ffmpeg mpv
           packaging/macos/build.sh
           codesign --verify --strict target/install/macos/MyTube.app
           plutil -lint target/install/macos/MyTube.app/Contents/Info.plist
           test "$(plutil -extract CFBundleShortVersionString raw target/install/macos/MyTube.app/Contents/Info.plist)" = "$PACKAGE_VERSION"
-          ditto -c -k --norsrc --noextattr target/install/macos "target/install/$PACKAGE_NAME.zip"
           python3 packaging/macos/build-dmg.py target/install/macos/MyTube.app "target/install/$PACKAGE_NAME.dmg"
-      - name: Launch packaged macOS app
-        if: runner.os == 'macOS'
-        run: |
-          export MYTUBE_DATA_DIR="$RUNNER_TEMP/mytube-smoke"
-          mkdir -p "$RUNNER_TEMP/mytube-empty"
-          export MYTUBE_SCAN_ROOTS="$RUNNER_TEMP/mytube-empty"
-          mountpoint="$RUNNER_TEMP/mytube-dmg"
-          mkdir -p "$mountpoint"
-          hdiutil attach -readonly -nobrowse -mountpoint "$mountpoint" "target/install/$PACKAGE_NAME.dmg"
-          trap 'hdiutil detach "$mountpoint"' EXIT
-          test "$(readlink "$mountpoint/Applications")" = /Applications
-          ditto "$mountpoint/MyTube.app" "$RUNNER_TEMP/MyTube.app"
-          hdiutil detach "$mountpoint"
+          # A manually rebuilt older tag may still have a ZIP-based bootstrap.
+          if grep -Fq 'macos-$arch.zip' packaging/install.sh; then
+            ditto -c -k --norsrc --noextattr target/install/macos "target/install/$PACKAGE_NAME.zip"
+          fi
+      - name: Test drag installation and launch
+        if: matrix.os == 'macos-15'
+        run: &macos-smoke |
+          set -euo pipefail
+          export MYTUBE_APPLICATIONS_DIR="$RUNNER_TEMP/Applications"
+          export MYTUBE_RELEASE="file://$PWD/target/install"
+          mkdir -p "$RUNNER_TEMP/volume" "$MYTUBE_APPLICATIONS_DIR"
+          hdiutil attach -readonly -nobrowse -mountpoint "$RUNNER_TEMP/volume" target/install/*-macos-arm64.dmg
+          trap 'hdiutil detach "$RUNNER_TEMP/volume"' EXIT
+          test "$(readlink "$RUNNER_TEMP/volume/Applications")" = /Applications
+          ditto "$RUNNER_TEMP/volume/MyTube.app" "$MYTUBE_APPLICATIONS_DIR/MyTube.app"
+          hdiutil detach "$RUNNER_TEMP/volume"
           trap - EXIT
-          contents="$RUNNER_TEMP/MyTube.app/Contents"
-          export PATH="$contents/MacOS:$PATH"
-          export MYTUBE_LIBMPV="$contents/MacOS/libmpv.2.dylib"
-          "$contents/MacOS/ffprobe" -version
-          cargo test --locked native_tools_apply_to_decoded_video -- --ignored
-          "$contents/MacOS/mytube" &
+          if grep -Fq 'macos-arm64.dmg' packaging/install.sh; then
+            sh packaging/install.sh
+          fi
+          bin="$MYTUBE_APPLICATIONS_DIR/MyTube.app/Contents/MacOS"
+          codesign --verify --deep --strict "$MYTUBE_APPLICATIONS_DIR/MyTube.app"
+          "$bin/ffmpeg" -version >/dev/null
+          "$bin/ffprobe" -version >/dev/null
+          if [[ -f packaging/stream-tools.py ]]; then
+            "$bin/yt-dlp" --version
+            "$bin/qjs" -e '1'
+          fi
+          export MYTUBE_DATA_DIR="$RUNNER_TEMP/mytube-smoke"
+          export MYTUBE_SCAN_ROOTS="$RUNNER_TEMP/mytube-empty"
+          mkdir -p "$MYTUBE_SCAN_ROOTS"
+          "$bin/mytube" &
           player_pid=$!
           trap 'kill "$player_pid" 2>/dev/null || true' EXIT
           for attempt in {1..30}; do
-            if [ -s "$MYTUBE_DATA_DIR/library.sqlite3" ] && sqlite3 "$MYTUBE_DATA_DIR/library.sqlite3" 'SELECT theme FROM appearance LIMIT 1' 2>/dev/null | grep -q .; then
+            kill -0 "$player_pid"
+            if [[ -s "$MYTUBE_DATA_DIR/library.sqlite3" ]] && sqlite3 "$MYTUBE_DATA_DIR/library.sqlite3" 'SELECT theme FROM appearance LIMIT 1' 2>/dev/null | grep -q .; then
               exit 0
             fi
-            kill -0 "$player_pid"
             sleep 1
           done
           exit 1
+      - name: Test bundled playback runtime
+        if: matrix.os == 'macos-15'
+        run: |
+          bin="$RUNNER_TEMP/Applications/MyTube.app/Contents/MacOS"
+          PATH="$bin:$PATH" MYTUBE_LIBMPV="$bin/libmpv.2.dylib" cargo test --locked native_tools_apply_to_decoded_video -- --ignored
+          if [[ -f tests/stream-playback.py ]]; then
+            PATH="$bin:$PATH" MYTUBE_LIBMPV="$bin/libmpv.2.dylib" python3 tests/stream-playback.py
+          fi
       - name: Build Windows installer archive
         if: runner.os == 'Windows'
         shell: pwsh
@@ -166,6 +203,12 @@ jobs:
           $installed = Join-Path $env:LOCALAPPDATA 'Programs\MyTube'
           $env:Path = "$installed;$env:Path"
           $env:MYTUBE_LIBMPV = Join-Path $installed 'libmpv-2.dll'
+          if (Test-Path 'packaging/stream-tools.py') {
+            & (Join-Path $installed 'yt-dlp.exe') --version
+            if ($LASTEXITCODE -ne 0) { throw 'Installed yt-dlp failed' }
+            & (Join-Path $installed 'qjs.exe') -e '1'
+            if ($LASTEXITCODE -ne 0) { throw 'Installed QuickJS failed' }
+          }
           cargo test --locked native_tools_apply_to_decoded_video -- --ignored
           if ($LASTEXITCODE -ne 0) { throw 'Installed playback runtime failed' }
       - name: Launch packaged Windows app with software OpenGL
@@ -205,7 +248,9 @@ jobs:
             Get-Content -LiteralPath $startupLog
           }
       - uses: actions/upload-artifact@v7.0.2
+        if: matrix.os != 'macos-26'
         with:
+          compression-level: 0
           name: ${{ env.PACKAGE_NAME }}
           path: |
             target/install/linux/*.deb
@@ -213,8 +258,27 @@ jobs:
             target/install/*.dmg
           if-no-files-found: error
 
-  release:
+  macos-compatibility:
     needs: verify
+    runs-on: macos-26
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.release_tag && format('refs/tags/{0}', inputs.release_tag) || github.sha }}
+      - name: Download the tested Apple silicon DMG
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml)
+          gh run download "$GITHUB_RUN_ID" --name "mytube-$version-macos-arm64" --dir target/install
+      - name: Test drag installation and launch on macOS 26
+        run: *macos-smoke
+
+  release:
+    needs: [verify, macos-compatibility]
     if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
     runs-on: ubuntu-24.04
     permissions:
@@ -233,10 +297,10 @@ jobs:
         shell: bash
         run: |
           version=${RELEASE_TAG#v}
-          names=("mytube_${version}_amd64.deb" "mytube-$version-windows-x64.zip")
-          for platform in macos-arm64 macos-26-arm64; do
-            names+=("mytube-$version-$platform.dmg" "mytube-$version-$platform.zip")
-          done
+          names=("mytube-$version-macos-arm64.dmg" "mytube_${version}_amd64.deb" "mytube-$version-windows-x64.zip")
+          if [[ -f "installers/mytube-$version-macos-arm64/mytube-$version-macos-arm64.zip" ]]; then
+            names+=("mytube-$version-macos-arm64.zip")
+          fi
           assets=()
           for name in "${names[@]}"; do
             file=$(find installers -type f -name "$name")
