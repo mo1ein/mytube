@@ -121,16 +121,10 @@ impl AspectLock {
         let changed = ratio != self.ratio;
         #[cfg(target_os = "macos")]
         if changed {
-            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-            let Ok(handle) = _frame.window_handle() else {
+            let Some(window) = super::macos::frame_view(_frame).and_then(|view| view.window())
+            else {
                 return;
             };
-            let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
-                return;
-            };
-            // The root frame owns this live NSView for the duration of the UI callback.
-            let view = unsafe { handle.ns_view.cast::<objc2_app_kit::NSView>().as_ref() };
-            let Some(window) = view.window() else { return };
             if let Some(ratio) = ratio {
                 window.setContentAspectRatio(objc2_foundation::NSSize::new(ratio.into(), 1.));
             } else {

@@ -2,10 +2,8 @@
 use eframe::egui::{self, Context, Rect};
 use objc2::{MainThreadOnly, rc::Retained};
 use objc2_app_kit::{
-    NSAppearance, NSAppearanceCustomization, NSAppearanceNameAccessibilityHighContrastAqua,
-    NSAppearanceNameAccessibilityHighContrastDarkAqua, NSAppearanceNameAqua,
-    NSAppearanceNameDarkAqua, NSApplication, NSAutoresizingMaskOptions, NSColor, NSGlassEffectView,
-    NSView, NSWindow,
+    NSAppearanceCustomization, NSApplication, NSAutoresizingMaskOptions, NSColor,
+    NSGlassEffectView, NSView, NSWindow,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 
@@ -13,18 +11,8 @@ use crate::ui::control_bar::DisplayMaterial;
 
 use crate::player::options::Section;
 use crate::ui::settings_form::NativeForm;
-use objc2_foundation::NSString;
-use std::ptr::NonNull;
 
-unsafe extern "C" {
-    fn mytube_settings_window(parent: &NSWindow) -> *mut NSWindow;
-    fn mytube_form_create(parent: &NSView) -> *mut NSView;
-    fn mytube_settings_surface_style(surface: &NSView, radius: f64);
-    fn mytube_form_accessibility(form: &NSView, mounted: bool);
-    fn mytube_form_background(form: &NSView, color: &NSColor);
-    fn mytube_form_update(form: &NSView, bytes: *const u8, length: usize);
-    fn mytube_form_event(form: &NSView) -> *mut NSString;
-}
+use mytube_native::macos::{PlayerForm, set_background, settings_window, style_surface};
 
 #[derive(Default)]
 pub(in crate::ui) struct SettingsGlass {
@@ -35,8 +23,7 @@ pub(in crate::ui) struct SettingsGlass {
     app_active: Option<bool>,
     appearance: Option<(egui::Theme, DisplayMaterial, u8)>,
     glass: Option<Retained<NSGlassEffectView>>,
-    form: Option<Retained<NSView>>,
-    model: Vec<u8>,
+    form: Option<Retained<PlayerForm>>,
     last_refresh: Option<std::time::Instant>,
 }
 
@@ -86,9 +73,7 @@ impl SettingsGlass {
         if self.panel.is_none()
             && let Some(form) = &self.form
         {
-            unsafe {
-                mytube_form_accessibility(form, false);
-            }
+            form.set_accessibility_mounted(false);
         }
         if let Some(panel) = self.panel.take() {
             panel.orderOut(None);
@@ -103,7 +88,6 @@ impl SettingsGlass {
         if let Some(container) = self.container.take() {
             container.removeFromSuperview();
         }
-        self.model.clear();
         self.last_refresh = None;
         self.appearance = None;
     }
@@ -168,7 +152,7 @@ impl SettingsGlass {
                     if surface.frame() != content {
                         surface.setFrame(content);
                     }
-                    unsafe { mytube_settings_surface_style(surface, radius) };
+                    style_surface(surface, radius);
                 }
                 self.update_material(ctx, glass);
             }
@@ -179,7 +163,7 @@ impl SettingsGlass {
             }
             if self.panel.is_none()
                 && let Some(parent) = self.root.as_ref().and_then(|root| root.window())
-                && let Some(panel) = unsafe { Retained::from_raw(mytube_settings_window(&parent)) }
+                && let Some(panel) = settings_window(&parent)
                 && let Some(content) = panel.contentView()
             {
                 self.mount(&content, content.bounds(), true);
@@ -226,13 +210,11 @@ impl SettingsGlass {
         glass.setCornerRadius(0.);
         glass.setAutoresizingMask(size_mask);
         surface.addSubview(&glass);
-        self.form = unsafe { Retained::from_raw(mytube_form_create(surface)) };
+        self.form = Some(PlayerForm::mount(surface));
         parent.addSubview(&container);
         if !resize && let Some(form) = &self.form {
             form.setAutoresizingMask(size_mask);
-            unsafe {
-                mytube_form_accessibility(form, true);
-            }
+            form.set_accessibility_mounted(true);
         }
         self.glass = Some(glass);
         self.container = Some(container);
@@ -247,11 +229,7 @@ impl SettingsGlass {
     ) -> bool {
         let mut open = true;
         if let Some(view) = &self.form {
-            // AppKit returns an autoreleased string on the main thread.
-            let event =
-                unsafe { NonNull::new(mytube_form_event(view)).map(|p| p.as_ref().to_string()) };
-            let action = event
-                .and_then(|value| serde_json::from_str::<(String, serde_json::Value)>(&value).ok());
+            let action = view.next_event();
             let mut current = section;
             if let Some((id, value)) = &action {
                 if id == "close" {
@@ -273,19 +251,13 @@ impl SettingsGlass {
             {
                 let mut form = NativeForm::new(ctx, current.title(), action);
                 contents(current, &mut form);
-                let model = serde_json::to_vec(&serde_json::json!({
-                    "rows": form.rows,
-                    "section": current.title(),
-                    "tabs": Section::ALL.map(Section::title),
-                    "compact": compact,
-                    "sidebar": self.panel.is_none(),
-                }))
-                .expect("valid native control values");
-                if self.model != model {
-                    // The bridge consumes the borrowed bytes before returning.
-                    unsafe { mytube_form_update(view, model.as_ptr(), model.len()) };
-                    self.model = model;
-                }
+                view.update(
+                    current.title(),
+                    &Section::ALL.map(Section::title),
+                    compact,
+                    self.panel.is_none(),
+                    form.rows,
+                );
                 self.last_refresh = Some(std::time::Instant::now());
             }
             ctx.request_repaint_after(std::time::Duration::from_millis(32));
@@ -328,24 +300,17 @@ impl SettingsGlass {
                 1. - amount,
             );
             if let Some(form) = &self.form {
-                unsafe {
-                    mytube_form_background(form, &color);
-                }
+                set_background(form, &color);
             }
             if let Some(panel) = &self.panel {
                 panel.setOpaque(amount == 0.);
                 panel.setTitlebarAppearsTransparent(true);
                 panel.setBackgroundColor(Some(&NSColor::clearColor()));
             }
-            let name = unsafe {
-                match (theme, material == DisplayMaterial::HighContrast) {
-                    (egui::Theme::Dark, true) => NSAppearanceNameAccessibilityHighContrastDarkAqua,
-                    (egui::Theme::Light, true) => NSAppearanceNameAccessibilityHighContrastAqua,
-                    (egui::Theme::Dark, false) => NSAppearanceNameDarkAqua,
-                    (egui::Theme::Light, false) => NSAppearanceNameAqua,
-                }
-            };
-            let appearance = NSAppearance::appearanceNamed(name);
+            let appearance = super::native_appearance(
+                theme == egui::Theme::Dark,
+                material == DisplayMaterial::HighContrast,
+            );
             container.setAppearance(appearance.as_deref());
             if let Some(panel) = &self.panel {
                 panel.setAppearance(appearance.as_deref());

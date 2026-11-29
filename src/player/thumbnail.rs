@@ -1,7 +1,7 @@
 //! A paused, silent decoder on the timeline worker avoids reopening the file
 //! and starting FFmpeg for every approximate frame. Exact frames use the normal cache.
-use super::{Core, Load, Video, ffi};
-use anyhow::{Result, ensure};
+use super::{Client, Load, Video, ffi::Event};
+use anyhow::{Context, Result, bail, ensure};
 use eframe::egui::ColorImage;
 use std::{
     ffi::CString,
@@ -11,7 +11,7 @@ use std::{
 
 #[derive(Default)]
 pub(crate) struct DraftDecoder {
-    decoder: Option<(Core, (i64, i64))>,
+    decoder: Option<(Client, (i64, i64))>,
 }
 impl DraftDecoder {
     pub fn release(&mut self) {
@@ -33,7 +33,7 @@ impl DraftDecoder {
         let key = video.thumbnail_key();
         if self.decoder.as_ref().is_none_or(|(_, k)| *k != key) {
             self.release();
-            let core = Core::open()?;
+            let core = Client(std::sync::Arc::new(super::ffi::Client::open(&[])?));
             let scale =
                 c"lavfi=[scale=192:144:force_original_aspect_ratio=decrease:force_divisible_by=2]";
             for (name, value) in [
@@ -65,22 +65,22 @@ impl DraftDecoder {
                 },
             ])?;
         }
-        let core = &self.decoder.as_ref().unwrap().0;
+        let (core, _) = self
+            .decoder
+            .as_ref()
+            .context("Thumbnail decoder unavailable")?;
+        let mut events = core.events()?;
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
             ensure!(
                 active() && Instant::now() < deadline,
                 "Thumbnail request expired"
             );
-            // Only this worker reads the dedicated decoder's event queue.
-            let event = unsafe { &*(core.api.mpv_wait_event)(core.handle.as_ptr(), 0.01) };
-            if event.id == ffi::EVENT_PLAYBACK_RESTART {
-                break;
+            match events.next(0.01) {
+                Event::PlaybackRestart => break,
+                Event::EndFile { .. } | Event::Shutdown => bail!("Thumbnail unavailable"),
+                _ => {}
             }
-            ensure!(
-                event.id != ffi::EVENT_END_FILE && event.id != ffi::EVENT_SHUTDOWN,
-                "Thumbnail unavailable"
-            );
         }
         let dir = tempfile::tempdir()?;
         let file = dir.path().join("frame.jpg");

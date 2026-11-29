@@ -1,11 +1,8 @@
 use std::time::{Duration, Instant};
 
-use eframe::{
-    egui::{
-        self, Align, Align2, Color32, Context, Id, Layout, Pos2, Rect, Sense, Slider, Stroke, Ui,
-        ViewportCommand, pos2, vec2,
-    },
-    glow,
+use eframe::egui::{
+    self, Align, Align2, Color32, Context, Id, Layout, Pos2, Rect, Sense, Slider, Stroke, Ui,
+    ViewportCommand, pos2, vec2,
 };
 
 use crate::{
@@ -838,16 +835,24 @@ impl Watch {
             self.now_playing = None;
             return None;
         };
+        let main_thread = objc2::MainThreadMarker::new()?;
         let now_playing = self
             .now_playing
-            .get_or_insert_with(|| NowPlaying::new(&self.ctx));
+            .get_or_insert_with(|| NowPlaying::new(&self.ctx, main_thread));
         let end = playback_end(video, &state);
         let rate = if state.paused || state.ended {
             0.0
         } else {
             state.speed
         };
-        now_playing.publish(&video.title, at.max(0.0), end, rate, state.ended, queue);
+        now_playing.publish(
+            &video.title,
+            at.max(0.0),
+            end,
+            rate,
+            state.ended,
+            (queue.previous.is_some(), queue.next.is_some()),
+        );
         let mut navigation = None;
         for action in now_playing.actions() {
             match action {
@@ -865,7 +870,7 @@ impl Watch {
         navigation
     }
 
-    pub fn shutdown(&mut self, gl: Option<&glow::Context>, service: &Service) {
+    pub fn shutdown(&mut self, gl: Option<&mytube_native::CurrentGl<'_>>, service: &Service) {
         self.save_checkpoint(service, true);
         if self.session.is_some() {
             service.flush_positions();
@@ -1872,7 +1877,7 @@ impl Watch {
                     .then(|| control_bar::timeline_glass(layout, material, strip, 1.))
                     .flatten(),
                 glass_indicator.then(|| {
-                    material_button(indicator, if paused { c"play.fill" } else { c"pause.fill" })
+                    material_button(indicator, if paused { "play.fill" } else { "pause.fill" })
                 }),
             ],
             (top && show_controls).then_some(strip),
@@ -2417,7 +2422,7 @@ impl Watch {
                         Rect::from_center_size(center, vec2(64., 64.) * scale),
                         (32. * scale).ceil() as u8,
                         opacity,
-                        Some(if paused { c"pause.fill" } else { c"play.fill" }),
+                        Some(if paused { "pause.fill" } else { "play.fill" }),
                     );
                     let icon = if classic {
                         Icon::ClassicTransport(if paused { 32 } else { 0 })

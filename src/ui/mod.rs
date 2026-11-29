@@ -165,7 +165,11 @@ impl Desktop {
     }
 }
 
-impl eframe::App for Desktop {
+impl mytube_native::DesktopApp for Desktop {
+    fn raw_input_hook(&mut self, ctx: &Context, raw: &mut egui::RawInput) {
+        self.0.borrow_mut().raw_input_hook(ctx, raw);
+    }
+
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         self.0.borrow_mut().ui(ui, frame);
     }
@@ -175,8 +179,8 @@ impl eframe::App for Desktop {
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
         self.0.borrow().clear_color(visuals)
     }
-    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
-        self.0.borrow_mut().on_exit(gl);
+    fn on_exit(&mut self, current: Option<&mytube_native::CurrentGl<'_>>) {
+        self.0.borrow_mut().on_exit(current);
     }
 }
 
@@ -205,7 +209,7 @@ pub struct MyTube {
     #[cfg(target_os = "macos")]
     library_glass: macos::library_glass::LibraryGlass,
     #[cfg(target_os = "macos")]
-    _glass_accessibility: macos::GlassAccessibility,
+    _glass_accessibility: mytube_native::macos::GlassAccessibility,
     service: Service,
     settings: Settings,
     browser: Browser,
@@ -275,7 +279,7 @@ impl MyTube {
             #[cfg(target_os = "macos")]
             library_glass: Default::default(),
             #[cfg(target_os = "macos")]
-            _glass_accessibility: macos::GlassAccessibility::new(ctx),
+            _glass_accessibility: macos::watch_accessibility(ctx),
             service,
             settings: Settings::default(),
             browser: Browser::default(),
@@ -2809,7 +2813,7 @@ impl MyTube {
     }
 }
 
-impl eframe::App for MyTube {
+impl MyTube {
     fn raw_input_hook(&mut self, ctx: &Context, raw: &mut egui::RawInput) {
         self.read_catalog_pan(ctx, raw);
     }
@@ -2935,7 +2939,7 @@ impl eframe::App for MyTube {
         self.watch.prepare_pip_window();
     }
 
-    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+    fn on_exit(&mut self, gl: Option<&mytube_native::CurrentGl<'_>>) {
         self.watch.shutdown(gl, &self.service);
     }
 

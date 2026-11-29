@@ -1,0 +1,22 @@
+//! MyTube's native integration boundary.
+//!
+//! This crate owns the native handles and callbacks used for desktop playback
+//! and platform controls. GPU operations use a borrowed, thread-bound context.
+#![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]
+
+mod glass;
+mod graphics;
+#[cfg(target_os = "macos")]
+pub mod macos;
+pub mod mpv;
+#[cfg(windows)]
+mod power;
+mod video;
+mod video_mask;
+
+pub use glass::Glass;
+pub use graphics::{CurrentGl, DesktopApp, GlProc, paint_callback, run_native};
+#[cfg(windows)]
+pub use power::battery_percent;
+pub use video::{VideoFrame, VideoRenderer};
+pub use video_mask::VideoMask;

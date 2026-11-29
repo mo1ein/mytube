@@ -1,3 +1,7 @@
+[workspace]
+members = ["native"]
+resolver = "3"
+
 [package]
 name = "mytube"
 version = "1.0.1"
@@ -13,7 +17,7 @@ directories = "6"
 dunce = "1"
 eframe = { version = "0.36.2", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
-libloading = "0.8.9"
+mytube-native = { path = "native" }
 rfd = "0.17.2"
 rusqlite = { version = "0.38", features = ["bundled", "hooks"] }
 serde = { version = "1", features = ["derive"] }
@@ -22,16 +26,17 @@ sysinfo = { version = "0.37", default-features = false, features = ["disk"] }
 tempfile = "3"
 trash = "5"
 unicode-bidi = "0.3.18"
+url = "2"
 wait-timeout = "0.2"
 walkdir = "2"
+webbrowser = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-raw-window-handle = "0.6"
-block2 = "0.6"
 dispatch2 = "0.3"
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSAccessibility", "NSAppearance", "NSCell", "NSGlassEffectView", "NSGraphics", "NSColor", "NSMenu", "NSMenuItem", "NSImage", "NSApplication", "NSResponder", "NSSharingService", "NSView", "NSWindow", "NSWorkspace"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSArray", "NSDictionary", "NSGeometry", "NSNotification", "NSOperation", "NSRunLoop", "NSString", "NSURL", "NSValue"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSAppearance", "NSApplication", "NSColor", "NSGlassEffectView", "NSImage", "NSMenu", "NSMenuItem", "NSResponder", "NSView", "NSWindow", "NSWorkspace"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSDictionary", "NSGeometry", "NSString"] }
+objc2-vision = { version = "0.3.2", default-features = false, features = ["std", "VNObservation", "VNRecognizeTextRequest", "VNRequest", "VNRequestHandler"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 percent-encoding = "2"
@@ -39,6 +44,3 @@ zbus = "5"
 
 [profile.dev]
 debug = 0
-
-[build-dependencies]
-cc = "1"
