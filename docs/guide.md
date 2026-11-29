@@ -48,6 +48,12 @@ Choose **Delete…**, review the selected files, and click **Delete**. Then choo
 
 ## Watch and seek
 
+### Network streams
+
+Choose **Add source → Add stream link**, paste a YouTube watch or share link, and select **Save and play**. The same dialog accepts HTTP and HTTPS video files, HLS playlists, and RTSP and RTMP streams. While watching a stream, select another link under **Saved streams** or use the previous and next controls. After you save your first link, **Streams** appears in the library sidebar. Browse saved streams in grid or list view, search or sort them, and click a stream to play it. Hover over a card or row, or focus it with the keyboard, to reveal the × for removing the link. Removing the last link returns you to **All videos**. Source builds use yt-dlp and QuickJS or Deno for YouTube playback.
+
+If YouTube asks you to sign in, choose **Open in browser** to use your default browser’s YouTube session.
+
 ### Mini player
 
 ![Hovering over Dua Lipa’s Physical reveals the mini-player controls. Moving along the timeline previews two different frames, then moving away hides the controls.](media/film-and-music/mini-player-hover.gif)

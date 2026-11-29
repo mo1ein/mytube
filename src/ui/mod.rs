@@ -134,6 +134,7 @@ enum Location {
     All,
     Recent,
     WatchLater,
+    Streams,
     Collection(i64),
     Source(i64),
 }
@@ -387,7 +388,9 @@ impl MyTube {
     }
 
     fn watch_visible_videos(&mut self) {
-        let visible = !self.watch.fullscreen() && (!self.watch.active() || self.watch.mini());
+        let visible = self.location != Location::Streams
+            && !self.watch.fullscreen()
+            && (!self.watch.active() || self.watch.mini());
         let videos = self
             .browser
             .viewport()
@@ -534,6 +537,7 @@ impl MyTube {
         }
         let mut filter = self.filter.clone();
         match self.location {
+            Location::Streams => return,
             Location::All => {}
             Location::Recent => {
                 filter.added_since = Some(
@@ -1022,6 +1026,7 @@ impl MyTube {
                 .map_or_else(|| "All videos".into(), folder_label),
             Location::Recent => "Recently added".into(),
             Location::WatchLater => "Watch Later".into(),
+            Location::Streams => "Streams".into(),
             Location::Collection(id) => self
                 .settings
                 .collections
@@ -1115,6 +1120,19 @@ impl MyTube {
                         .clicked()
                         {
                             self.choose(Location::WatchLater);
+                        }
+                        if !self.settings.streams.is_empty()
+                            && theme::nav(
+                                ui,
+                                "Streams",
+                                Icon::External,
+                                self.location == Location::Streams,
+                                !expanded,
+                            )
+                            .on_hover_text("Streams")
+                            .clicked()
+                        {
+                            self.choose(Location::Streams);
                         }
                         let create = if expanded {
                             ui.add_space(14.0);
@@ -1292,18 +1310,27 @@ impl MyTube {
                     window_handle(ui, "header_gap", gap);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.add_enabled_ui(self.ready, |ui| {
+                            let streams = self.location == Location::Streams && !playing;
                             if catalog_button(
                                 &self.watch,
                                 ui,
                                 "add_source",
-                                "Add source",
-                                110.,
+                                if streams {
+                                    "Add stream link"
+                                } else {
+                                    "Add source"
+                                },
+                                if streams { 134. } else { 110. },
                                 false,
                                 Some(Icon::Plus),
                             )
                             .clicked()
                             {
-                                self.dialog = Some(dialogs::Dialog::Sources);
+                                self.dialog = Some(if streams {
+                                    Dialog::stream_link(false)
+                                } else {
+                                    Dialog::Sources
+                                });
                             }
                             self.theme_button(ui);
                             if playing
@@ -1369,7 +1396,8 @@ impl MyTube {
             ui.memory_mut(|memory| memory.request_focus(id));
         }
         let focused = ui.memory(|memory| memory.has_focus(id));
-        let mut suggestions = if focused && self.dialog.is_none() {
+        let streams = self.location == Location::Streams;
+        let mut suggestions = if focused && self.dialog.is_none() && !streams {
             self.browser.suggestions()
         } else {
             Vec::new()
@@ -1436,13 +1464,25 @@ impl MyTube {
                                 .id(id)
                                 .char_limit(240)
                                 .font(egui::FontId::proportional(14.0))
-                                .hint_text(text("Search videos", 14.0, colors.muted))
+                                .hint_text(text(
+                                    if streams {
+                                        "Search streams"
+                                    } else {
+                                        "Search videos"
+                                    },
+                                    14.0,
+                                    colors.muted,
+                                ))
                                 .desired_width(input_width)
                                 .min_size(vec2(input_width, 34.0))
                                 .vertical_align(Align::Center)
                                 .frame(Frame::NONE),
                         )
-                        .on_hover_text("Search by name or full path")
+                        .on_hover_text(if streams {
+                            "Search saved stream addresses"
+                        } else {
+                            "Search by name or full path"
+                        })
                         .changed();
                     if self.filter.text.is_empty() {
                         let (rect, response) =
@@ -1798,17 +1838,17 @@ impl MyTube {
         }
     }
 
-    fn toolbar(&mut self, ui: &mut Ui) {
+    fn toolbar(&mut self, ui: &mut Ui, count: Option<usize>) {
         let colors = theme::palette(ui);
         let title = if self.filter.text.trim().is_empty() {
             self.title()
         } else {
             "Search results".into()
         };
-        let count = self.browser.total();
+        let streams = self.location == Location::Streams;
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
-                if let Some(path) = self.breadcrumb_path() {
+                if !streams && let Some(path) = self.breadcrumb_path() {
                     self.breadcrumbs(ui, &path);
                 } else {
                     self.subfolders = None;
@@ -1818,7 +1858,12 @@ impl MyTube {
                     format!(
                         "{} {}",
                         grouped(count),
-                        if count == 1 { "video" } else { "videos" }
+                        match (streams, count) {
+                            (true, 1) => "stream",
+                            (true, _) => "streams",
+                            (false, 1) => "video",
+                            (false, _) => "videos",
+                        }
                     )
                 } else if self.ready {
                     "Searching…".into()
@@ -1841,23 +1886,35 @@ impl MyTube {
         let mut modified = false;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().interact_size.y = 34.0;
-            modified |= self.quick_filters(ui);
-            let more = catalog_button(
-                &self.watch,
-                ui,
-                "advanced_filters",
-                "Filters",
-                76.,
-                false,
-                Some(Icon::Filter),
-            );
-            if more.clicked() {
-                self.dialog = Some(dialogs::Dialog::Filters(Box::new(
-                    dialogs::FilterDraft::new(self.filter.clone()),
-                )));
+            if !streams {
+                modified |= self.quick_filters(ui);
+                let more = catalog_button(
+                    &self.watch,
+                    ui,
+                    "advanced_filters",
+                    "Filters",
+                    76.,
+                    false,
+                    Some(Icon::Filter),
+                );
+                if more.clicked() {
+                    self.dialog = Some(dialogs::Dialog::Filters(Box::new(
+                        dialogs::FilterDraft::new(self.filter.clone()),
+                    )));
+                }
             }
             if self.filter.narrowing()
-                && icon_button(ui, "Clear filters", Icon::Close, Quiet).clicked()
+                && icon_button(
+                    ui,
+                    if streams {
+                        "Clear search"
+                    } else {
+                        "Clear filters"
+                    },
+                    Icon::Close,
+                    Quiet,
+                )
+                .clicked()
             {
                 self.filter = Filter {
                     sort: self.filter.sort,
@@ -1963,29 +2020,45 @@ impl MyTube {
         }
         ui.add_space((ui.available_size_before_wrap().x - group_width).max(0.0));
         let mut modified = false;
+        let streams = self.location == Location::Streams;
+        let available = if streams {
+            &[Sort::Recent, Sort::AddedOldest, Sort::Title][..]
+        } else {
+            &Sort::ALL[..]
+        };
+        let current = if available.contains(&self.filter.sort) {
+            self.filter.sort
+        } else {
+            Sort::Recent
+        };
+        let description = if streams {
+            "Sort streams"
+        } else {
+            "Sort videos"
+        };
         let sort = catalog_button(
             &self.watch,
             ui,
             "video_sort",
-            self.filter.sort.label(),
+            current.label(),
             SORT_WIDTH,
             false,
             None,
         )
-        .on_hover_text("Sort videos");
+        .on_hover_text(description);
         sort.widget_info(|| {
             egui::WidgetInfo::labeled(
                 egui::WidgetType::ComboBox,
                 true,
-                format!("Sort videos: {}", self.filter.sort.label()),
+                format!("{description}: {}", current.label()),
             )
         });
         if let Some(choice) = choose_filter(
             &self.watch,
             &sort,
             SORT_WIDTH,
-            Sort::ALL.into_iter().map(|s| (s, s.label())),
-            self.filter.sort,
+            available.iter().copied().map(|s| (s, s.label())),
+            current,
         ) {
             modified = choice != self.filter.sort;
             self.filter.sort = choice;
@@ -2062,6 +2135,74 @@ impl MyTube {
         }
     }
 
+    fn streams_page(&mut self, ui: &mut Ui, progress: &Progress) {
+        let query = self.filter.text.trim().to_lowercase();
+        let mut matches = self
+            .settings
+            .streams
+            .iter()
+            .enumerate()
+            .filter(|(_, link)| query.is_empty() || link.label().to_lowercase().contains(&query))
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        self.toolbar(ui, Some(matches.len()));
+        if matches.is_empty() {
+            self.empty(ui, progress, false);
+            return;
+        }
+        let streams = &self.settings.streams;
+        match self.filter.sort {
+            Sort::Title => {
+                matches.sort_by_cached_key(|&index| streams[index].label().to_lowercase())
+            }
+            Sort::AddedOldest => {}
+            _ => matches.reverse(),
+        }
+        let grid = marquee::Grid::catalog(self.view, ui.available_width(), matches.len());
+        let (area, _) =
+            ui.allocate_exact_size(vec2(ui.available_width(), grid.height()), Sense::hover());
+        let visible = ui.clip_rect().translate(-area.min.to_vec2());
+        let mut play = None;
+        for row in grid.visible_rows(visible) {
+            let start = row * grid.columns;
+            for (col, &index) in matches[start..(start + grid.columns).min(matches.len())]
+                .iter()
+                .enumerate()
+            {
+                let link = &streams[index];
+                let video = Video::from_stream(link.clone());
+                let rect = grid.item_rect(start + col).translate(area.min.to_vec2());
+                ui.scope_builder(
+                    egui::UiBuilder::new().id_salt(link.as_str()).max_rect(rect),
+                    |ui| {
+                        let active =
+                            self.watch.video().and_then(|v| v.stream.as_ref()) == Some(link);
+                        let (item, _, _) = if self.view.list {
+                            library::list_item(ui, &video, active, grid.size.y, &mut self.thumbs)
+                        } else {
+                            library::card(ui, &video, active, grid.size, &mut self.thumbs)
+                        };
+                        if library::artwork_action(
+                            ui,
+                            &item,
+                            self.view.list,
+                            false,
+                            Icon::Close,
+                            &format!("Remove {} from Streams", video.title),
+                        ) {
+                            self.service.send(Action::RemoveStream(link.clone()));
+                        } else if item.clicked() {
+                            play = Some(video);
+                        }
+                    },
+                );
+            }
+        }
+        if let Some(video) = play {
+            self.play(video, PlaybackView::FullPlayer);
+        }
+    }
+
     fn body(&mut self, ui: &mut Ui, progress: &Progress) {
         egui::CentralPanel::default()
             .frame(Frame::NONE)
@@ -2074,7 +2215,12 @@ impl MyTube {
                 let mut columns = ui.new_child(egui::UiBuilder::new().max_rect(content));
                 let close = self.detail_panel(&mut columns);
                 let catalog_right = columns.available_rect_before_wrap().right();
-                let salt = ("video_content", self.view.list, self.view.size);
+                let salt = (
+                    "video_content",
+                    self.location == Location::Streams,
+                    self.view.list,
+                    self.view.size,
+                );
                 if self.pan_input.blocking() {
                     scroll = scroll.scroll_source(egui::scroll_area::ScrollSource {
                         drag: egui::scroll_area::DragScroll::Never,
@@ -2093,7 +2239,11 @@ impl MyTube {
                             page.set_max_width(catalog_right - page.max_rect().left());
                             page.shrink_clip_rect(page.clip_rect().with_max_x(catalog_right));
                             theme::layer(Color32::TRANSPARENT, 24, 18).show(page, |ui| {
-                                self.toolbar(ui);
+                                if self.location == Location::Streams {
+                                    self.streams_page(ui, progress);
+                                    return;
+                                }
+                                self.toolbar(ui, self.browser.total());
                                 match self.browser.total() {
                                     _ if self.startup_error.is_some() || self.browser.failed() => {
                                         self.empty(ui, progress, true)
@@ -2118,7 +2268,11 @@ impl MyTube {
     }
 
     fn read_catalog_pan(&mut self, ctx: &Context, raw: &mut egui::RawInput) {
-        if self.dialog.is_some() || !raw.focused || (self.watch.active() && !self.watch.mini()) {
+        if self.location == Location::Streams
+            || self.dialog.is_some()
+            || !raw.focused
+            || (self.watch.active() && !self.watch.mini())
+        {
             self.pan_input.clear();
             self.pan_selection = None;
             return;
@@ -2368,11 +2522,12 @@ impl MyTube {
                             let saved = self.settings.watch_later.contains(&video.id);
                             let save_label = watch_later_label(saved);
                             if !pan_blocks_pointer
-                                && library::watch_later_button(
+                                && library::artwork_action(
                                     ui,
                                     &response,
                                     self.view.list,
                                     saved,
+                                    Icon::Clock,
                                     save_label,
                                 )
                             {
@@ -2576,6 +2731,12 @@ impl MyTube {
 
     fn empty(&mut self, ui: &mut Ui, progress: &Progress, error: bool) {
         let colors = theme::palette(ui);
+        let streams = self.location == Location::Streams;
+        let narrowing = if streams {
+            !self.filter.text.trim().is_empty()
+        } else {
+            self.filter.narrowing()
+        };
         let (heading, description) = if error {
             (
                 "Couldn’t open the library",
@@ -2584,7 +2745,7 @@ impl MyTube {
                     .unwrap_or("The catalog could not be read.")
                     .to_owned(),
             )
-        } else if let Some(status) = self.browser.path_status() {
+        } else if !streams && let Some(status) = self.browser.path_status() {
             match status {
                 SearchPathStatus::Unsupported => (
                     "Unsupported file",
@@ -2599,18 +2760,27 @@ impl MyTube {
                     "Add this file’s containing folder as a source to check for videos.".into(),
                 ),
             }
-        } else if (progress.running || self.validating) && !self.filter.narrowing() {
+        } else if !streams && (progress.running || self.validating) && !narrowing {
             (
                 "Looking for videos",
                 "Your videos will appear here as the scan finds them.".into(),
             )
-        } else if self.filter.narrowing() {
+        } else if streams && narrowing {
+            (
+                "No matching streams",
+                "Try a different stream address.".into(),
+            )
+        } else if narrowing {
             (
                 "No matching videos",
                 "Try a different search or clear your filters.".into(),
             )
         } else {
             match self.location {
+                Location::Streams => (
+                    "No saved streams yet",
+                    "Choose Add stream link to save your first stream.".into(),
+                ),
                 Location::Collection(_) => (
                     "This collection is empty",
                     "Right-click a video in your library to add it to a collection.".into(),
@@ -2649,10 +2819,11 @@ impl MyTube {
             ui.add_space(((height - 300.0) * 0.5).max(7.0));
             ui.vertical_centered(|ui| {
                 if error
-                    || matches!(
-                        self.browser.path_status(),
-                        Some(SearchPathStatus::Unsupported)
-                    )
+                    || !streams
+                        && matches!(
+                            self.browser.path_status(),
+                            Some(SearchPathStatus::Unsupported)
+                        )
                 {
                     let (rect, _) = ui.allocate_exact_size(vec2(48.0, 64.0), Sense::hover());
                     Icon::Info.paint(ui.painter(), rect.center(), 32.0, colors.text);
@@ -2668,7 +2839,7 @@ impl MyTube {
                 ui.add(egui::Label::new(text(description, 13.5, colors.muted)).wrap());
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    let first_library = self.location == Location::All && !self.filter.narrowing();
+                    let first_library = self.location == Location::All && !narrowing;
                     if self.startup_error.is_some() && ui.button("Retry opening library").clicked()
                     {
                         self.startup_error = None;
@@ -2682,9 +2853,14 @@ impl MyTube {
                         if button(ui, "Add drive", Some(Icon::Disk), Secondary).clicked() {
                             self.open_drives();
                         }
-                    } else if self.filter.narrowing() {
+                    } else if narrowing {
                         ui.add_space((ui.available_width() - 124.0).max(0.0) / 2.0);
-                        if button(ui, "Clear filters", Some(Icon::Close), Secondary).clicked() {
+                        let label = if streams {
+                            "Clear search"
+                        } else {
+                            "Clear filters"
+                        };
+                        if button(ui, label, Some(Icon::Close), Secondary).clicked() {
                             self.filter = Filter {
                                 sort: self.filter.sort,
                                 directory: self.filter.directory.clone(),
@@ -2719,6 +2895,9 @@ impl MyTube {
         );
         if !self.watch.fullscreen() {
             if !self.watch.active() || self.watch.mini() {
+                if self.location == Location::Streams && self.settings.streams.is_empty() {
+                    self.choose(Location::All);
+                }
                 self.sidebar(ui);
             }
             self.header(ui);
@@ -3440,6 +3619,167 @@ mod tests {
                 assert!(!egui::Popup::is_any_open(&ctx));
             }
         }
+    }
+
+    #[test]
+    fn library_sidebar_opens_streams_and_filtered_rows_play_the_saved_link() {
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        let service = Service::start_with(ctx.clone(), || anyhow::bail!("isolated stream library"));
+        let mut app = MyTube::new(&ctx, None, false, service);
+        app.ready = true;
+        let links = [
+            "https://example.org/music",
+            "https://example.org/sports?token=private",
+        ]
+        .map(|url| crate::model::StreamLink::parse(url).unwrap());
+        let draw =
+            |app: &mut MyTube, events| ctx.run_ui(catalog_input(events), |ui| app.show_ui(ui));
+        let button_center = |output: &egui::FullOutput, label: &str| {
+            let (_, button) = output
+                .platform_output
+                .accesskit_update
+                .as_ref()?
+                .nodes
+                .iter()
+                .find(|(_, node)| {
+                    node.role() == egui::accesskit::Role::Button && node.label() == Some(label)
+                })?;
+            let rect = button.bounds()?;
+            Some(egui::pos2(
+                ((rect.x0 + rect.x1) / 2.) as f32,
+                ((rect.y0 + rect.y1) / 2.) as f32,
+            ))
+        };
+        for expanded in [true, false] {
+            app.sidebar_open = expanded;
+            let output = draw(&mut app, vec![]);
+            assert!(button_center(&output, "Streams").is_none());
+            assert!(button_center(&output, "Add source").is_some());
+            output.drop_without_applying_deltas();
+        }
+        app.settings.streams = links.to_vec();
+        for expanded in [true, false] {
+            app.sidebar_open = expanded;
+            app.choose(Location::All);
+            let output = draw(&mut app, vec![]);
+            let nav = button_center(&output, "Streams").unwrap();
+            output.drop_without_applying_deltas();
+            draw(&mut app, click_at(nav, Modifiers::NONE)).drop_without_applying_deltas();
+            assert!(app.location == Location::Streams);
+            let output = draw(&mut app, vec![]);
+            assert!(button_center(&output, "example.org/music").is_some());
+            assert!(button_center(&output, "Add stream link").is_some());
+            output.drop_without_applying_deltas();
+        }
+        let output = draw(&mut app, vec![]);
+        let grid_item = button_center(&output, "example.org/sports").unwrap();
+        assert_eq!(
+            grid_item.y,
+            button_center(&output, "example.org/music").unwrap().y
+        );
+        let toggle = button_center(&output, "Switch to list view").unwrap();
+        output.drop_without_applying_deltas();
+        draw(&mut app, click_at(toggle, Modifiers::NONE)).drop_without_applying_deltas();
+        let output = draw(&mut app, vec![]);
+        assert!(button_center(&output, "Switch to grid view").is_some());
+        assert!(
+            button_center(&output, "example.org/sports").unwrap().y
+                < button_center(&output, "example.org/music").unwrap().y
+        );
+        output.drop_without_applying_deltas();
+        app.filter.text = "missing".into();
+        let output = draw(&mut app, vec![]);
+        assert!(button_center(&output, "Streams").is_some());
+        assert!(button_center(&output, "example.org/music").is_none());
+        assert!(app.location == Location::Streams);
+        output.drop_without_applying_deltas();
+        app.filter.text.clear();
+        ctx.memory_mut(|m| m.request_focus(Id::new(SEARCH_ID)));
+        let output = draw(&mut app, vec![egui::Event::Paste("SPORTS".into())]);
+        assert!(button_center(&output, "example.org/music").is_none());
+        let row = button_center(&output, "example.org/sports").unwrap();
+        output.drop_without_applying_deltas();
+        draw(&mut app, vec![]).drop_without_applying_deltas();
+        draw(&mut app, click_at(row, Modifiers::NONE)).drop_without_applying_deltas();
+        assert_eq!(
+            app.watch.video().and_then(|video| video.stream.as_ref()),
+            Some(&links[1])
+        );
+        app.watch.minimize();
+        app.settings.streams.clear();
+        let output = draw(&mut app, vec![]);
+        assert!(app.location == Location::All);
+        assert!(button_center(&output, "Streams").is_none());
+        assert!(app.filter.text.is_empty());
+        output.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn add_stream_link_accepts_paste_and_opens_the_player() {
+        let ctx = Context::default();
+        let (_hold, startup) = std::sync::mpsc::channel::<()>();
+        let service = Service::start_with(ctx.clone(), move || {
+            let _ = startup.recv();
+            anyhow::bail!("isolated stream dialog")
+        });
+        let mut app = MyTube::new(&ctx, None, false, service);
+        app.dialog = Some(Dialog::Sources);
+        app.settings
+            .streams
+            .push(crate::model::StreamLink::parse("https://example.org/saved").unwrap());
+        let draw = |app: &mut MyTube, events| {
+            ctx.run_ui(catalog_input(events), |ui| {
+                app.show_dialog(ui.ctx(), &Progress::default())
+            })
+        };
+        draw(&mut app, vec![]).drop_without_applying_deltas();
+        let output = draw(&mut app, vec![]);
+        let has_saved_list = |output: &egui::FullOutput| {
+            output.shapes.iter().any(|entry| {
+            matches!(&entry.shape, egui::Shape::Text(s) if matches!(s.galley.text(), "Saved streams" | "example.org/saved"))
+        })
+        };
+        assert!(!has_saved_list(&output));
+        let add = output
+            .shapes
+            .iter()
+            .find_map(|entry| match &entry.shape {
+                egui::Shape::Text(s) if s.galley.text() == "Add stream link" => {
+                    Some(s.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap();
+        output.drop_without_applying_deltas();
+        draw(&mut app, click_at(add, Modifiers::NONE)).drop_without_applying_deltas();
+        assert!(matches!(app.dialog, Some(Dialog::StreamLink { .. })));
+        let output = draw(&mut app, vec![]);
+        assert!(!has_saved_list(&output));
+        output.drop_without_applying_deltas();
+        let first = "https://example.org/movies/first.mp4";
+        draw(&mut app, vec![egui::Event::Paste(first.into())]).drop_without_applying_deltas();
+        let field = ctx.memory(|m| m.focused()).unwrap();
+        ctx.memory_mut(|m| m.surrender_focus(field));
+        let select_all = egui::Event::Key {
+            key: egui::Key::A,
+            physical_key: Some(egui::Key::A),
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND | Modifiers::MAC_CMD,
+        };
+        let url = "https://media.example.org/live.m3u8?token=signed";
+        draw(&mut app, vec![select_all, egui::Event::Paste(url.into())])
+            .drop_without_applying_deltas();
+        assert!(matches!(&app.dialog, Some(Dialog::StreamLink { input, .. }) if input == url));
+        draw(&mut app, vec![key(egui::Key::Enter, true)]).drop_without_applying_deltas();
+        assert!(app.dialog.is_none());
+        assert!(app.location == Location::Streams);
+        assert_eq!(
+            app.watch.video().unwrap().stream.as_ref().unwrap().as_str(),
+            url
+        );
+        assert!(app.playback_request.is_none());
     }
 
     #[test]

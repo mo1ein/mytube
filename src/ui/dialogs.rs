@@ -12,13 +12,18 @@ use super::{
 };
 use crate::{
     files::{DeleteMode, Operation},
-    model::{CollectionTarget, DateRange, Filter, Source, Video},
+    model::{CollectionTarget, DateRange, Filter, Source, StreamLink, Video},
     scan::Progress,
     service::Action,
 };
 
 pub enum Dialog {
     Sources,
+    StreamLink {
+        input: String,
+        focus_on_open: bool,
+        from_sources: bool,
+    },
     Drive,
     Path(Box<PathEntry>),
     Collection(String, Vec<i64>),
@@ -108,6 +113,14 @@ impl FilterDraft {
 }
 
 impl Dialog {
+    pub fn stream_link(from_sources: bool) -> Self {
+        Self::StreamLink {
+            input: String::new(),
+            focus_on_open: true,
+            from_sources,
+        }
+    }
+
     pub fn path(target: PathTarget) -> Self {
         Self::Path(Box::new(PathEntry {
             target,
@@ -152,6 +165,7 @@ impl MyTube {
         let id = match dialog {
             Dialog::Sources => "sources",
             Dialog::Drive => "drives",
+            Dialog::StreamLink { .. } => "stream_link",
             Dialog::Path(_) => "choose_path",
             Dialog::Collection(..) => "new_collection",
             Dialog::Filters(_) => "filters",
@@ -170,8 +184,10 @@ impl MyTube {
         let native = false;
         #[cfg(target_os = "macos")]
         let mut frame_start = 0;
-        let source_page = matches!(&dialog, Dialog::Sources | Dialog::Drive)
-            || matches!(&dialog, Dialog::Path(entry) if matches!(entry.target, PathTarget::Source | PathTarget::Exclusion));
+        let source_page = matches!(
+            &dialog,
+            Dialog::Sources | Dialog::Drive | Dialog::StreamLink { .. }
+        ) || matches!(&dialog, Dialog::Path(entry) if matches!(entry.target, PathTarget::Source | PathTarget::Exclusion));
         let surface = if source_page {
             colors.back
         } else {
@@ -216,6 +232,11 @@ impl MyTube {
                 match &mut dialog {
                     Dialog::Sources => self.sources_dialog(ui, progress),
                     Dialog::Drive => self.drive_dialog(ui),
+                    Dialog::StreamLink {
+                        input,
+                        focus_on_open,
+                        from_sources,
+                    } => self.stream_dialog(ui, input, focus_on_open, *from_sources),
                     Dialog::Path(state) => self.path_dialog(ui, state),
                     Dialog::Collection(name, videos) => self.collection_dialog(ui, name, videos),
                     Dialog::Filters(filter) => self.filter_dialog(ui, filter),
@@ -388,7 +409,7 @@ impl MyTube {
         title(
             ui,
             "Library sources",
-            "Manage automatic drives, folder sources, and exclusions.",
+            "Add folders, drives, or network streams to your library.",
         );
         ui.horizontal_wrapped(|ui| {
             if self
@@ -402,6 +423,12 @@ impl MyTube {
                 .clicked()
             {
                 self.open_drives();
+            }
+            if self
+                .source_action(ui, "Add stream link", Some(Icon::External), Secondary)
+                .clicked()
+            {
+                self.dialog = Some(Dialog::stream_link(true));
             }
             if ui
                 .add_enabled_ui(
@@ -473,6 +500,90 @@ impl MyTube {
         right(ui, |ui| {
             self.source_action(ui, "Done", None, Secondary).clicked()
         })
+    }
+
+    fn stream_dialog(
+        &mut self,
+        ui: &mut Ui,
+        input: &mut String,
+        focus_on_open: &mut bool,
+        from_sources: bool,
+    ) -> bool {
+        title(
+            ui,
+            "Add a stream link",
+            "Paste a YouTube link or a direct stream URL. The link is saved on this device.",
+        );
+        let id = ui.make_persistent_id("stream_url");
+        // This modal has one editable field. Route Select All there even if
+        // focus moved to an action, then let TextEdit process input in order.
+        let select_all = ui.input(|i| {
+            i.events.iter().any(|e| {
+                matches!(e,
+                    egui::Event::Key { key: Key::A, pressed: true, modifiers, .. }
+                        if modifiers.matches_exact(Modifiers::COMMAND)
+                )
+            })
+        });
+        if select_all {
+            ui.memory_mut(|memory| memory.request_focus(id));
+        }
+        let field = ui
+            .scope(|ui| {
+                ui.visuals_mut().selection.bg_fill = theme::focus_color(ui).gamma_multiply(0.45);
+                ui.add(
+                    TextEdit::singleline(input)
+                        .id(id)
+                        .desired_width(ui.available_width())
+                        .hint_text("https://example.com/live.m3u8"),
+                )
+            })
+            .inner;
+        if std::mem::take(focus_on_open) {
+            field.request_focus();
+        }
+        let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        let link = StreamLink::parse(input);
+        if !input.trim().is_empty() && link.is_err() {
+            ui.label(text(
+                "Paste a YouTube video link or an HTTP, HTTPS, RTSP, or RTMP stream address.",
+                12.,
+                theme::danger_text(ui),
+            ));
+        }
+        ui.add_space(8.);
+        let (play, back) = right(ui, |ui| {
+            let play = ui
+                .add_enabled_ui(link.is_ok(), |ui| {
+                    button(ui, "Save and play", Some(Icon::Play), Primary)
+                })
+                .inner
+                .clicked();
+            (
+                play,
+                button(
+                    ui,
+                    if from_sources { "Back" } else { "Cancel" },
+                    None,
+                    Secondary,
+                )
+                .clicked(),
+            )
+        });
+        if back {
+            if from_sources {
+                self.dialog = Some(Dialog::Sources);
+            }
+            return true;
+        } else if (play || enter)
+            && let Ok(link) = link
+            && self.service.send(Action::SaveStream(link.clone()))
+        {
+            self.choose(super::Location::Streams);
+            self.play(Video::from_stream(link), super::PlaybackView::FullPlayer);
+            return true;
+        }
+        false
     }
 
     fn source_rows(&self, ui: &mut Ui, paths: &[Source], exclusion: bool) {
