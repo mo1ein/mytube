@@ -46,8 +46,92 @@ fn unix_nanos(time: SystemTime) -> i64 {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamLink(Box<url::Url>);
+
+impl StreamLink {
+    pub fn parse(input: &str) -> anyhow::Result<Self> {
+        let input = input.trim();
+        anyhow::ensure!(
+            !input.chars().any(char::is_control),
+            "Enter a single stream URL."
+        );
+        let (scheme, _) = input
+            .split_once("://")
+            .ok_or_else(|| anyhow::anyhow!("Enter a full stream URL, including its protocol."))?;
+        let url = url::Url::parse(input)?;
+        anyhow::ensure!(
+            scheme.eq_ignore_ascii_case(url.scheme())
+                && matches!(
+                    url.scheme(),
+                    "http" | "https" | "rtsp" | "rtsps" | "rtmp" | "rtmps"
+                )
+                && url.has_host(),
+            "Use an HTTP, HTTPS, RTSP, or RTMP stream URL with a host."
+        );
+        Ok(Self(Box::new(url)))
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+
+    pub fn is_youtube(&self) -> bool {
+        matches!(self.0.scheme(), "http" | "https")
+            && self.0.domain().is_some_and(|host| {
+                let host = host.trim_end_matches('.');
+                host == "youtu.be" || host == "youtube.com" || host.ends_with(".youtube.com")
+            })
+    }
+
+    pub fn label(&self) -> String {
+        // User information and signed query parameters are only needed for playback.
+        let label =
+            self.0[url::Position::BeforeHost..url::Position::AfterPath].trim_end_matches('/');
+        if self.0.path() == "/watch"
+            && let Some(id) = self.youtube_video_id()
+        {
+            return format!("{label}?v={id}");
+        }
+        label.to_owned()
+    }
+
+    fn youtube_video_id(&self) -> Option<String> {
+        if !self.is_youtube() {
+            return None;
+        }
+        let url = &self.0;
+        let mut parts = url.path_segments()?;
+        let first = parts.next()?;
+        let id = if url.domain()?.trim_end_matches('.') == "youtu.be" {
+            first.to_owned()
+        } else if first == "watch" {
+            url.query_pairs()
+                .find(|(key, _)| key == "v")?
+                .1
+                .into_owned()
+        } else if matches!(first, "shorts" | "live" | "embed") {
+            parts.next()?.to_owned()
+        } else {
+            return None;
+        };
+        (id.len() == 11
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
+        .then_some(id)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn youtube_embed_url(&self) -> Option<String> {
+        self.youtube_video_id()
+            .map(|id| format!("https://www.youtube.com/embed/{id}"))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Video {
+    pub stream: Option<StreamLink>,
     pub id: i64,
     pub rev: i64,
     pub path: PathBuf,
@@ -70,6 +154,25 @@ pub struct Media {
 }
 
 impl Video {
+    pub fn from_stream(link: StreamLink) -> Self {
+        Self {
+            title: link.label(),
+            stream: Some(link),
+            // Catalog ids start at one. Stream playback has no local file or scan revision.
+            id: 0,
+            rev: 0,
+            path: PathBuf::new(),
+            ext: String::new(),
+            stamp: Stamp {
+                bytes: 0,
+                modified: 0,
+            },
+            added: 0,
+            created: None,
+            media: Media::default(),
+        }
+    }
+
     pub fn thumbnail_key(&self) -> (i64, i64) {
         (self.id, self.rev)
     }

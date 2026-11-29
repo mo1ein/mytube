@@ -92,6 +92,18 @@ pub fn initialize(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+pub fn stream_sources(db: &Connection) -> Result<Vec<crate::model::StreamLink>> {
+    let urls: Vec<String> = collect(
+        db,
+        "SELECT url FROM stream_sources ORDER BY rowid",
+        [],
+        |row| row.get(0),
+    )?;
+    urls.iter()
+        .map(|url| crate::model::StreamLink::parse(url))
+        .collect()
+}
+
 pub fn sources(db: &Connection, table: &str) -> Result<Vec<Source>> {
     let sql = match table {
         "sources" => {
@@ -411,6 +423,7 @@ fn collect<T, P: rusqlite::Params>(
 
 fn video(row: &Row<'_>) -> rusqlite::Result<Video> {
     Ok(Video {
+        stream: None,
         id: row.get(0)?,
         rev: row.get(1)?,
         path: from_key(row.get_ref(2)?.as_blob()?),

@@ -1102,6 +1102,7 @@ mod tests {
                 .unwrap()
         };
         let mut video = Video {
+            stream: None,
             id: 1,
             rev: 1,
             path: "video.mp4".into(),

@@ -3280,6 +3280,7 @@ mod tests {
 
     pub(super) fn catalog_video(id: i64) -> Video {
         Video {
+            stream: None,
             id,
             rev: 1,
             path: PathBuf::from(format!("videos/{id}.mp4")),
