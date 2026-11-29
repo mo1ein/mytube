@@ -42,6 +42,9 @@ def resolve_dependency(name, binary):
 def bundle_runtime(app):
     contents = app / "Contents"
     executables = contents / "MacOS"
+    run(sys.executable, Path(__file__).resolve().parents[1] / "stream-tools.py",
+        "macos-arm64", executables)
+    run("codesign", "--force", "--sign", "-", "--timestamp=none", executables / "qjs")
     frameworks = contents / "Frameworks"
     frameworks.mkdir()
     ffmpeg = Path(output("brew", "--prefix", "ffmpeg"))

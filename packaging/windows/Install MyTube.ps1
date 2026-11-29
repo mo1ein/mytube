@@ -48,6 +48,8 @@ $mpv = Get-VerifiedArchive 'https://github.com/shinchiro/mpv-winbuild-cmake/rele
 $vulkanBuild = 'VulkanRT-X64-1.4.363.0-Components'
 $vulkan = Get-VerifiedArchive "https://sdk.lunarg.com/sdk/download/1.4.363.0/windows/$vulkanBuild.zip" 'A25A927AA8B9F0371048F1861CF88AC3B9BC9B1FB332C42D897C8AB32695769A'
 $destination = Join-Path $env:LOCALAPPDATA 'Programs\MyTube'
+$ytdlp = Get-VerifiedArchive 'https://github.com/yt-dlp/yt-dlp/releases/download/2026.11.23/yt-dlp.exe' '622ed48023cac1daa52a3bf3a6ac38f03514de214b5f0fa069389fd0f6d17e5c'
+$qjs = Get-VerifiedArchive 'https://github.com/quickjs-ng/quickjs/releases/download/v0.18.0/qjs-windows-x86_64.exe' 'ff03398d74ea6e6bd3a8e58058f7003225abcac229d7d57775b7aaae812a49c7'
 $stage = Join-Path $cache ([guid]::NewGuid().ToString())
 New-Item -ItemType Directory -Path $stage | Out-Null
 try {
@@ -64,6 +66,8 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "$tool could not run on this system." }
     }
     New-Item -ItemType Directory -Path $destination -Force | Out-Null
+    Copy-Item -LiteralPath $ytdlp -Destination $destination -Force
+    Copy-Item -LiteralPath $qjs -Destination (Join-Path $destination 'qjs.exe') -Force
     Copy-Item -LiteralPath (Join-Path $mediaTools 'ffmpeg.exe'), (Join-Path $mediaTools 'ffprobe.exe'), (Join-Path $stage 'libmpv-2.dll') -Destination $destination -Force
     Copy-Item -LiteralPath (Join-Path $stage "$vulkanBuild/x64/vulkan-1.dll"), (Join-Path $stage "$vulkanBuild/VulkanRT-License.txt") -Destination $destination -Force
     Copy-Item -LiteralPath (Join-Path $stage "$ffmpegBuild/LICENSE") -Destination (Join-Path $destination 'FFmpeg-LICENSE.txt') -Force
