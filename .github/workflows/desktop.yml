@@ -147,7 +147,9 @@ jobs:
           ditto "$RUNNER_TEMP/volume/MyTube.app" "$MYTUBE_APPLICATIONS_DIR/MyTube.app"
           hdiutil detach "$RUNNER_TEMP/volume"
           trap - EXIT
-          if grep -Fq 'macos-arm64.dmg' packaging/install.sh; then
+          if grep -Fq 'packaging/install.sh | bash' README.md; then
+            curl -fsSL "file://$PWD/packaging/install.sh" | bash
+          elif grep -Fq 'macos-arm64.dmg' packaging/install.sh; then
             sh packaging/install.sh
           fi
           bin="$MYTUBE_APPLICATIONS_DIR/MyTube.app/Contents/MacOS"

@@ -30,7 +30,7 @@
 ## Install
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/mo1ein/mytube/main/packaging/install.sh -o install-mytube.sh && sh install-mytube.sh
+curl -fsSL https://raw.githubusercontent.com/mo1ein/mytube/main/packaging/install.sh | bash
 ```
 
 You can also download the installer for your platform from [GitHub Releases](https://github.com/mo1ein/mytube/releases).
