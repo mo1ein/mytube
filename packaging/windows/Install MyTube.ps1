@@ -1,3 +1,4 @@
+param([string]$StageDirectory)
 $ErrorActionPreference = 'Stop'
 $binary = Join-Path $PSScriptRoot 'mytube.exe'
 if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) {
@@ -47,7 +48,7 @@ $mpv = Get-VerifiedArchive 'https://github.com/shinchiro/mpv-winbuild-cmake/rele
 # This libmpv build imports vulkan-1.dll even when playback uses OpenGL.
 $vulkanBuild = 'VulkanRT-X64-1.4.363.0-Components'
 $vulkan = Get-VerifiedArchive "https://sdk.lunarg.com/sdk/download/1.4.363.0/windows/$vulkanBuild.zip" 'A25A927AA8B9F0371048F1861CF88AC3B9BC9B1FB332C42D897C8AB32695769A'
-$destination = Join-Path $env:LOCALAPPDATA 'Programs\MyTube'
+$destination = if ($StageDirectory) { $StageDirectory } else { Join-Path $env:LOCALAPPDATA 'Programs\MyTube' }
 $ytdlp = Get-VerifiedArchive 'https://github.com/yt-dlp/yt-dlp/releases/download/2026.11.23/yt-dlp.exe' '622ed48023cac1daa52a3bf3a6ac38f03514de214b5f0fa069389fd0f6d17e5c'
 $qjs = Get-VerifiedArchive 'https://github.com/quickjs-ng/quickjs/releases/download/v0.18.0/qjs-windows-x86_64.exe' 'ff03398d74ea6e6bd3a8e58058f7003225abcac229d7d57775b7aaae812a49c7'
 $stage = Join-Path $cache ([guid]::NewGuid().ToString())
@@ -77,6 +78,7 @@ try {
 $icon = Join-Path $PSScriptRoot 'mytube.ico'
 Copy-Item -LiteralPath $binary, $icon -Destination $destination -Force
 Copy-Item -Path (Join-Path $PSScriptRoot '*-LICENSE.txt') -Destination $destination -Force
+if ($StageDirectory) { return }
 $menu = [Environment]::GetFolderPath([Environment+SpecialFolder]::Programs)
 $shell = New-Object -ComObject WScript.Shell
 $shortcut = $shell.CreateShortcut((Join-Path $menu 'MyTube.lnk'))

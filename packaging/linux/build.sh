@@ -30,7 +30,7 @@ Section: video
 Priority: optional
 Architecture: $arch
 Maintainer: MyTube contributors
-Depends: libc6 (>= $glibc), libgcc-s1, libgl1, libegl1, libx11-6, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, mpv, libmpv2, ffmpeg, python3 (>= 3.10), curl, ca-certificates, xdg-utils, zenity
+Depends: libc6 (>= $glibc), libgcc-s1, libgl1, libegl1, libx11-6, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, mpv, libmpv2, ffmpeg, python3 (>= 3.10), curl, ca-certificates, xdg-utils, zenity, pkexec | policykit-1
 Recommends: xdg-desktop-portal
 Description: Desktop library for local videos
  Index, browse, organize, and play video files stored on local drives.

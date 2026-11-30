@@ -9,6 +9,7 @@ mod player;
 mod scan;
 mod service;
 mod ui;
+mod update;
 
 const DEFAULT_WINDOW_SIZE: [f32; 2] = [1370.0, 886.0];
 const MIN_WINDOW_SIZE: [f32; 2] = [700.0, 550.0];
@@ -29,7 +30,7 @@ fn native_settings_transparency() -> bool {
     }
 }
 
-fn main() -> eframe::Result {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let defer_window_size = cfg!(target_os = "linux")
         && std::env::var_os("WAYLAND_DISPLAY").is_some()
         && std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|desktop| {
@@ -64,7 +65,9 @@ fn main() -> eframe::Result {
             defer_window_size,
             service(ctx.clone()),
         ))
-    })
+    })?;
+    update::restart_if_updated()?;
+    Ok(())
 }
 
 #[cfg(test)]
