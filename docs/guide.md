@@ -156,7 +156,7 @@ On supported touchscreens, pan across videos with two fingers. On a trackpad, st
 | Toggle theater mode outside fullscreen | `T` | `T` | `T` |
 | Switch a playing or paused video between the main player and mini player | `I` | `I` | `I` |
 
-The 5-second and 10-second seek keys also work with the pointer over the mini player. To change the arrow-key interval, open **Settings → Playback → Seeking and volume → Arrow key seek (seconds)** and choose 1–120 seconds. An arrow-key seek briefly shows the destination time over the video.
+The 5-second and 10-second seek keys also work with the pointer over the mini player. To change the arrow-key interval, open **Settings → Playback → Seeking and volume → Arrow key seek (seconds)** and choose 1–120 seconds. Hold either arrow to preview nearby keyframes. Release it to land at the exact target time.
 
 #### Timeline, filmstrip, and panels
 

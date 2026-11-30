@@ -261,7 +261,11 @@ impl Worker<'_> {
                 self.precise = None;
                 run_control(core, command, ended)
             }
-            Control::Toggle | Control::SetPaused(_) | Control::Seek(_) | Control::Frame(_)
+            Control::Toggle
+            | Control::SetPaused(_)
+            | Control::Seek(_)
+            | Control::SeekKeyframe(_)
+            | Control::Frame(_)
                 if self.precise.is_some() =>
             {
                 Ok(())
@@ -423,6 +427,10 @@ pub(super) fn run_control(core: &Client, command: Control, ended: bool) -> Resul
             core.command(&[c"set", c"pause", if paused { c"yes" } else { c"no" }], 0)
         }
         Control::Seek(position) => seek_exact(core, position, false),
+        Control::SeekKeyframe(position) => {
+            let position = CString::new(format!("{:.3}", position.max(0.0)))?;
+            core.command(&[c"seek", position.as_c_str(), c"absolute+keyframes"], 0)
+        }
         Control::Volume(volume) => {
             let volume = CString::new(format!("{:.0}", volume.clamp(0.0, 100.0)))?;
             core.command(&[c"set", c"volume", &volume], 0)

@@ -86,6 +86,7 @@ struct SeekBar {
     drag: Option<RailDrag>,
     surface_drag: Option<SurfaceDrag>,
     pending: Option<(f64, Instant)>,
+    arrow_target: Option<f64>,
     precise: PreciseSeek,
 }
 
@@ -113,6 +114,7 @@ impl SeekBar {
     }
 
     fn mark_pending(&mut self, position: f64) {
+        self.arrow_target = None;
         self.pending = Some((position, Instant::now() + Duration::from_secs(1)));
     }
 
@@ -179,6 +181,7 @@ impl SeekBar {
     fn reset(&mut self) {
         self.drag = None;
         self.surface_drag = None;
+        self.arrow_target = None;
         self.pending = None;
         self.precise.finish(Finish::Cancel);
     }
@@ -1046,7 +1049,7 @@ impl Watch {
             .as_ref()
             .map(Session::state)
             .unwrap_or_default();
-        state.position = self.seeking.position(&state, ui.ctx());
+        state.position = self.keyboard_position(&state, ui.ctx());
         self.update_playback_flash(&state);
         self.update_navigation(ui, &queue, &mut state, shortcuts);
         self.prepare_timeline(&video, &state, service);
@@ -1820,7 +1823,7 @@ impl Watch {
             .as_ref()
             .map(Session::state)
             .unwrap_or_default();
-        state.position = self.seeking.position(&state, ctx);
+        state.position = self.keyboard_position(&state, ctx);
         self.update_playback_flash(&state);
         self.prepare_timeline(&video, &state, service);
         if state.ended
@@ -3236,6 +3239,22 @@ impl Watch {
         }
     }
 
+    fn keyboard_position(&mut self, state: &Playback, ctx: &Context) -> f64 {
+        if let Some(target) = self.seeking.arrow_target {
+            if !state.ready || state.error.is_some() || self.seeking.precise.gesture.is_some() {
+                self.seeking.arrow_target = None;
+            } else if [egui::Key::ArrowLeft, egui::Key::ArrowRight]
+                .into_iter()
+                .any(|key| super::player_keys::held(ctx, &self.prefs, key))
+            {
+                return target;
+            } else if let Some(session) = &self.session {
+                return self.seeking.seek(session, target, state.duration);
+            }
+        }
+        self.seeking.position(state, ctx)
+    }
+
     fn keyboard_seek(&mut self, ctx: &Context, state: &mut Playback) -> bool {
         use egui::Key;
         let count = |key| super::player_keys::count(ctx, &self.prefs, key, true);
@@ -3258,16 +3277,19 @@ impl Watch {
             && state.duration > 0.0
             && let Some(session) = &self.session
         {
-            state.position = self
-                .seeking
-                .seek(session, state.position + jump, state.duration);
+            let target = (state.position + jump).clamp(0., state.duration);
             if arrow != 0.0 {
+                // Preview the nearest keyframe while scrubbing, then decode the exact target on release.
+                self.seeking.arrow_target = Some(target);
+                session.send(Control::SeekKeyframe(target));
+                state.position = target;
                 self.feedback = Some((
                     Feedback::Seek(state.position),
                     Instant::now() + Duration::from_millis(self.prefs.feedback_duration_ms.into()),
                 ));
                 ctx.request_repaint();
             } else {
+                state.position = self.seeking.seek(session, target, state.duration);
                 self.reveal_controls();
             }
         }

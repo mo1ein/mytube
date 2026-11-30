@@ -184,6 +184,7 @@ pub enum Control {
     Toggle,
     SetPaused(bool),
     Seek(f64),
+    SeekKeyframe(f64),
     BeginPrecise(PreciseId, f64),
     PreviewPrecise(PreciseId),
     FinishPrecise(PreciseId, PreciseFinish),
@@ -879,6 +880,23 @@ mod tool_tests {
             .with_context(|| format!("applying the default for {}", option.key))?;
         }
         let filter = |key: &str| core.property(key).unwrap_or_default();
+        // Held arrows preview a keyframe; releasing the key must decode the requested frame
+        // even when playback is paused and the target lies between keyframes.
+        for command in [Control::SeekKeyframe(0.8), Control::Seek(0.8)] {
+            run_control(&core, command, false)?;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut seeking = false;
+            loop {
+                ensure!(Instant::now() < deadline, "keyboard seek did not finish");
+                match events.next(0.05) {
+                    Event::Seek => seeking = true,
+                    Event::PlaybackRestart if seeking => break,
+                    _ => {}
+                }
+            }
+        }
+        assert!((filter("time-pos").parse::<f64>()? - 0.8).abs() < 0.101);
+        assert_eq!(filter("pause"), "yes");
         for speed in [1.75, 0.25, 1.45, 2.0, 3.65, 4.0, 1.0] {
             run_control(&core, Control::Speed(speed), false)?;
             let deadline = Instant::now() + Duration::from_secs(2);
