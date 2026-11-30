@@ -45,6 +45,11 @@ jobs:
       - uses: actions/checkout@v5
         with:
           ref: ${{ inputs.release_tag && format('refs/tags/{0}', inputs.release_tag) || github.sha }}
+      - name: Select the Liquid Glass SDK for the Mac release
+        if: matrix.os == 'macos-15'
+        run: |
+          echo "DEVELOPER_DIR=/Applications/Xcode_26.3.app/Contents/Developer" >> "$GITHUB_ENV"
+          echo "MACOSX_DEPLOYMENT_TARGET=11.0" >> "$GITHUB_ENV"
       - name: Prepare Rust
         run: |
           rustup toolchain install stable --profile minimal --component rustfmt --component clippy
@@ -53,6 +58,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.os }}
+          env-vars: "CARGO CC CFLAGS CXX CMAKE RUST DEVELOPER_DIR MACOSX_DEPLOYMENT_TARGET"
           cache-bin: false
       - name: Read release version
         shell: bash
@@ -147,11 +153,14 @@ jobs:
           ditto "$RUNNER_TEMP/volume/MyTube.app" "$MYTUBE_APPLICATIONS_DIR/MyTube.app"
           hdiutil detach "$RUNNER_TEMP/volume"
           trap - EXIT
-          if grep -Fq 'macos-arm64.dmg' packaging/install.sh; then
+          if grep -Fq 'packaging/install.sh | bash' README.md; then
+            curl -fsSL "file://$PWD/packaging/install.sh" | bash
+          elif grep -Fq 'macos-arm64.dmg' packaging/install.sh; then
             sh packaging/install.sh
           fi
           bin="$MYTUBE_APPLICATIONS_DIR/MyTube.app/Contents/MacOS"
           codesign --verify --deep --strict "$MYTUBE_APPLICATIONS_DIR/MyTube.app"
+          xcrun vtool -show-build "$bin/mytube" | awk '$1 == "sdk" && int($2) >= 26 { glass = 1 } END { exit !glass }'
           "$bin/ffmpeg" -version >/dev/null
           "$bin/ffprobe" -version >/dev/null
           if [[ -f packaging/stream-tools.py ]]; then
