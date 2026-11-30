@@ -1617,9 +1617,20 @@ mod tests {
 
     #[test]
     fn control_hide_delay_upgrades_the_old_default_only_once() -> Result<()> {
-        for (old, expected) in [
-            (400, crate::player::options::DEFAULT_HIDE_DELAY_MS),
-            (1250, 1250),
+        for (version, old, expected) in [
+            (1, 400, crate::player::options::DEFAULT_HIDE_DELAY_MS),
+            (3, 700, crate::player::options::DEFAULT_HIDE_DELAY_MS),
+            (3, 400, 400),
+            (3, 1250, 1250),
+            (3, 2500, 2500),
+            (4, 2500, crate::player::options::DEFAULT_HIDE_DELAY_MS),
+            (4, 700, 700),
+            (5, 3500, crate::player::options::DEFAULT_HIDE_DELAY_MS),
+            (5, 100, 100),
+            (6, 4500, crate::player::options::DEFAULT_HIDE_DELAY_MS),
+            (6, 1250, 1250),
+            (7, 3000, crate::player::options::DEFAULT_HIDE_DELAY_MS),
+            (7, 1250, 1250),
         ] {
             let db = Connection::open_in_memory()?;
             catalog::initialize(&db)?;
@@ -1627,14 +1638,14 @@ mod tests {
                 "UPDATE player_settings SET options=json_set(options,'$.hide_delay_ms',?)",
                 [old],
             )?;
-            db.pragma_update(None, "user_version", 1)?;
+            db.pragma_update(None, "user_version", version)?;
             catalog::initialize(&db)?;
             let mut prefs = settings(&db)?.player;
             assert_eq!(prefs.hide_delay_ms, expected);
-            prefs.hide_delay_ms = 400;
+            prefs.hide_delay_ms = old;
             save_player_settings(&db, &prefs)?;
             catalog::initialize(&db)?;
-            assert_eq!(settings(&db)?.player.hide_delay_ms, 400);
+            assert_eq!(settings(&db)?.player.hide_delay_ms, old);
         }
         Ok(())
     }

@@ -89,6 +89,23 @@ pub fn initialize(db: &Connection) -> Result<()> {
         tx.pragma_update(None, "user_version", 3)?;
         tx.commit()?;
     }
+    if version < 8 {
+        let tx = db.unchecked_transaction()?;
+        let previous_default = match version {
+            ..=3 => 700,
+            4 => 2500,
+            5 => 3500,
+            6 => 4500,
+            _ => 3000,
+        };
+        tx.execute(
+            "UPDATE player_settings SET options=json_remove(options,'$.hide_delay_ms')
+             WHERE json_extract(options,'$.hide_delay_ms')=?",
+            [previous_default],
+        )?;
+        tx.pragma_update(None, "user_version", 8)?;
+        tx.commit()?;
+    }
     Ok(())
 }
 

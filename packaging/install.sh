@@ -91,21 +91,26 @@ install_mytube() {
         *) echo "MyTube supports macOS, Windows x64, and x86-64 Debian/Ubuntu." >&2; exit 1 ;;
     esac
 
-    printf 'Downloading %s\n' "$asset"
-    download
+    image="$work/$asset"
+    if [ "${MYTUBE_UPDATE_DMG:-}" ] && [ "${asset##*.}" = dmg ]; then
+        image=$MYTUBE_UPDATE_DMG
+    else
+        printf 'Downloading %s\n' "$asset"
+        download
+    fi
     case "$asset" in
         *.dmg)
             mkdir "$work/volume"
             if diskutil image attach --help >/dev/null 2>&1; then
                 use_diskutil=yes
-                diskutil image attach --readOnly --mountOptions nobrowse --mountPoint "$work/volume" "$work/$asset"
+                diskutil image attach --readOnly --mountOptions nobrowse --mountPoint "$work/volume" "$image"
             else
                 use_diskutil=no
-                hdiutil attach -readonly -nobrowse -mountpoint "$work/volume" "$work/$asset"
+                hdiutil attach -readonly -nobrowse -mountpoint "$work/volume" "$image"
             fi
             mountpoint="$work/volume"
             applications=${MYTUBE_APPLICATIONS_DIR:-"$HOME/Applications"}
-            destination="$applications/MyTube.app"
+            destination=${MYTUBE_UPDATE_DESTINATION:-"$applications/MyTube.app"}
             mkdir -p "$applications"
             stage=$(mktemp -d "$applications/.mytube.XXXXXX")
             /usr/bin/ditto "$mountpoint/MyTube.app" "$stage/MyTube.app"

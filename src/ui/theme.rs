@@ -1513,7 +1513,8 @@ pub(super) fn quiet_button(ui: &mut Ui, label: &str, width: f32) -> Response {
 
 pub fn icon_button(ui: &mut Ui, label: &str, icon: Icon, kind: ButtonKind) -> Response {
     let label = super::player_keys::label(ui.ctx(), label);
-    control(ui, &label, Some(icon), kind, true, None).on_hover_text(label.as_ref())
+    let response = control(ui, &label, Some(icon), kind, true, None);
+    super::control_bar::hover_text(ui, response, &label)
 }
 
 pub fn nav(ui: &mut Ui, label: &str, icon: Icon, selected: bool, icon_only: bool) -> Response {

@@ -35,6 +35,8 @@ curl -fsSL https://raw.githubusercontent.com/mo1ein/mytube/main/packaging/instal
 
 You can also download the installer for your platform from [GitHub Releases](https://github.com/mo1ein/mytube/releases).
 
+Installed copies check GitHub for new stable releases. Choose **Update** in the notification to install the new version in place and restart MyTube, or **View releases** to read the release notes.
+
 ### First launch
 
 > On first launch, MyTube looks for videos on mounted local drives. To choose exactly what appears, open **Manage sources** and add a folder or turn off automatic scanning. The catalog, previews, and playback stay local. You can opt to search OpenSubtitles from the player.

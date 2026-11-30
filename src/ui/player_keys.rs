@@ -71,6 +71,13 @@ pub(super) fn label<'a>(ctx: &Context, text: &'a str) -> std::borrow::Cow<'a, st
     text.into()
 }
 
+pub(super) fn held(ctx: &Context, prefs: &PlayerPreferences, action: Key) -> bool {
+    let binding = shortcut(prefs, action);
+    ctx.input(|i| {
+        i.focused && i.key_down(binding.logical_key) && i.modifiers.matches_exact(binding.modifiers)
+    })
+}
+
 pub(super) fn count(
     ctx: &Context,
     prefs: &PlayerPreferences,

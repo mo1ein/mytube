@@ -89,7 +89,7 @@ pub(crate) fn locate(name: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-fn quiet_command(executable: &Path) -> Command {
+pub(crate) fn quiet_command(executable: &Path) -> Command {
     #[allow(unused_mut)]
     let mut cmd = Command::new(executable);
     #[cfg(windows)]

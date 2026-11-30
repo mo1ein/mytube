@@ -112,7 +112,7 @@ impl InterfaceTheme {
 }
 
 pub const DEFAULT_GLASS_STRENGTH: u8 = 62;
-pub const DEFAULT_HIDE_DELAY_MS: u32 = 700;
+pub const DEFAULT_HIDE_DELAY_MS: u32 = 2500;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]

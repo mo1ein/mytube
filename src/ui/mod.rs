@@ -17,6 +17,7 @@ mod precise_seek;
 mod preview;
 mod settings_form;
 mod theme;
+mod updates;
 mod watch;
 
 use crate::{
@@ -212,6 +213,7 @@ pub struct MyTube {
     #[cfg(target_os = "macos")]
     _glass_accessibility: mytube_native::macos::GlassAccessibility,
     service: Service,
+    updates: updates::Updates,
     settings: Settings,
     browser: Browser,
     thumbs: Thumbnails,
@@ -282,6 +284,7 @@ impl MyTube {
             #[cfg(target_os = "macos")]
             _glass_accessibility: macos::watch_accessibility(ctx),
             service,
+            updates: Default::default(),
             settings: Settings::default(),
             browser: Browser::default(),
             thumbs: Thumbnails::default(),
@@ -2894,6 +2897,7 @@ impl MyTube {
             reduce_motion,
         );
         if !self.watch.fullscreen() {
+            self.updates.banner(ui);
             if !self.watch.active() || self.watch.mini() {
                 if self.location == Location::Streams && self.settings.streams.is_empty() {
                     self.choose(Location::All);
@@ -3034,6 +3038,7 @@ impl MyTube {
 
     fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.events(ctx);
+        self.updates.poll(ctx);
         self.watch.sync_minimized();
         theme::apply(ctx, self.appearance);
         self.watch.save_checkpoint(&self.service, false);
