@@ -1678,6 +1678,10 @@ impl Watch {
             let mut overlay = ui.new_child(
                 egui::UiBuilder::new()
                     .id_salt("control_bar")
+                    .ui_stack_info(
+                        control_bar::TooltipPlacement::new(controls, visible_strip, bar.player)
+                            .scope(),
+                    )
                     .max_rect(bar.rect),
             );
             overlay.set_opacity(opacity);
@@ -1705,6 +1709,14 @@ impl Watch {
             let mut overlay = ui.new_child(
                 egui::UiBuilder::new()
                     .id_salt("progress_strip")
+                    .ui_stack_info(
+                        control_bar::TooltipPlacement::new(
+                            strip,
+                            show_controls.then_some(controls),
+                            bar.player,
+                        )
+                        .scope(),
+                    )
                     .max_rect(strip),
             );
             overlay.set_opacity(opacity);
@@ -2003,14 +2015,18 @@ impl Watch {
             let mut overlay = ui.new_child(
                 egui::UiBuilder::new()
                     .id_salt("mini_progress")
+                    .ui_stack_info(
+                        control_bar::TooltipPlacement::new(strip, Some(actions[0]), rect).scope(),
+                    )
                     .max_rect(strip),
             );
             overlay.set_clip_rect(overlay.clip_rect().intersect(strip));
             self.timeline_strip(&mut overlay, state, strip, top, rect);
             let [open, close] = actions;
+            let tips = control_bar::TooltipPlacement::new(open, Some(strip), rect);
             [
-                mini_corner_action(ui, open, "Open in player", Icon::ExpandMini),
-                mini_corner_action(ui, close, "Close mini player", Icon::Close),
+                mini_corner_action(ui, open, "Open in player", Icon::ExpandMini, tips),
+                mini_corner_action(ui, close, "Close mini player", Icon::Close, tips),
             ]
         } else {
             [false, false]
@@ -3165,7 +3181,7 @@ impl Watch {
                             .any(|track| track.kind == TrackKind::Subtitle);
                         if ui
                             .add_enabled_ui(subtitle_available && ready, |ui| {
-                                button(
+                                let response = button(
                                     ui,
                                     "CC",
                                     None,
@@ -3174,8 +3190,8 @@ impl Watch {
                                     } else {
                                         OnVideo
                                     },
-                                )
-                                .on_hover_text("Captions (C)")
+                                );
+                                control_bar::hover_text(ui, response, "Captions (C)")
                             })
                             .inner
                             .clicked()
@@ -3435,7 +3451,13 @@ fn mini_actions(video: Rect) -> [Rect; 2] {
     [left, right].map(|x| Rect::from_min_size(pos2(x, y), vec2(SIZE, SIZE)))
 }
 
-fn mini_corner_action(ui: &Ui, rect: Rect, label: &str, icon: Icon) -> bool {
+fn mini_corner_action(
+    ui: &Ui,
+    rect: Rect,
+    label: &str,
+    icon: Icon,
+    tips: control_bar::TooltipPlacement,
+) -> bool {
     let response = ui.interact(rect, ui.make_persistent_id(label), Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
     let glass = theme::interface_theme(ui.ctx()).glass_ui();
@@ -3495,9 +3517,8 @@ fn mini_corner_action(ui: &Ui, rect: Rect, label: &str, icon: Icon) -> bool {
             egui::StrokeKind::Inside,
         );
     }
-    response
+    tips.show(response, label)
         .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(label)
         .clicked()
 }
 
@@ -3818,7 +3839,7 @@ fn volume_slider(
             fill,
         );
         response.widget_info(|| egui::WidgetInfo::slider(session.is_some(), volume, "Volume"));
-        if response.on_hover_text("Volume").changed()
+        if control_bar::hover_text(ui, response, "Volume").changed()
             && let Some(session) = session
         {
             session.send(Control::Volume(volume));
@@ -3852,13 +3873,12 @@ fn autoplay_toggle(ui: &mut Ui, enabled: &mut bool, width: f32) {
     ui.painter().circle_filled(center, 6.5, Color32::WHITE);
     let icon = if *enabled { Icon::Play } else { Icon::Pause };
     icon.paint(ui.painter(), center, 7.5, Color32::from_gray(32));
-    response
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(if *enabled {
-            "Autoplay is on"
-        } else {
-            "Autoplay is off"
-        });
+    let label = if *enabled {
+        "Autoplay is on"
+    } else {
+        "Autoplay is off"
+    };
+    control_bar::hover_text(ui, response, label).on_hover_cursor(egui::CursorIcon::PointingHand);
 }
 
 fn collection_button(
@@ -4607,8 +4627,7 @@ fn toggle_time_display(ui: &Ui, response: egui::Response, remaining: &mut bool) 
             egui::StrokeKind::Inside,
         );
     }
-    if response
-        .on_hover_text(label)
+    if control_bar::hover_text(ui, response, label)
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .clicked()
     {

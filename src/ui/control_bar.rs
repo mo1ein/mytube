@@ -394,6 +394,80 @@ pub(super) fn group(ui: &mut Ui, id: &str, row: Rect, x: f32) -> Ui {
     group
 }
 
+// Native glass sits above egui's tooltip layer. Anchor button labels outside the
+// whole controller, including a separate timeline on the same side of the video.
+#[derive(Clone, Copy)]
+pub(super) struct TooltipPlacement {
+    bounds: Rect,
+    below: bool,
+}
+
+impl TooltipPlacement {
+    pub fn new(surface: Rect, neighbor: Option<Rect>, player: Rect) -> Self {
+        let in_upper_half = |rect: Rect| rect.center().y < player.center().y;
+        let below = in_upper_half(surface);
+        let bounds = neighbor
+            .filter(|rect| in_upper_half(*rect) == below)
+            .map_or(surface, |rect| surface.union(rect));
+        Self { bounds, below }
+    }
+
+    pub fn scope(self) -> egui::UiStackInfo {
+        egui::UiStackInfo::default().with_tag_value("player_tooltip_placement", self)
+    }
+
+    pub fn show(self, response: Response, label: &str) -> Response {
+        use egui::RectAlign;
+        let anchor = Rect::from_x_y_ranges(response.rect.x_range(), self.bounds.y_range());
+        let mut tooltip = egui::Tooltip::for_enabled(&response);
+        let (align, alternatives): (_, &[_]) = if self.below {
+            (
+                RectAlign::BOTTOM,
+                &[
+                    RectAlign::BOTTOM_START,
+                    RectAlign::BOTTOM_END,
+                    RectAlign::TOP,
+                    RectAlign::TOP_START,
+                    RectAlign::TOP_END,
+                ],
+            )
+        } else {
+            (
+                RectAlign::TOP,
+                &[
+                    RectAlign::TOP_START,
+                    RectAlign::TOP_END,
+                    RectAlign::BOTTOM,
+                    RectAlign::BOTTOM_START,
+                    RectAlign::BOTTOM_END,
+                ],
+            )
+        };
+        tooltip.popup = tooltip
+            .popup
+            .anchor(anchor)
+            .align(align)
+            .align_alternatives(alternatives)
+            .gap(6.);
+        tooltip.show(|ui| {
+            ui.set_max_width(ui.spacing().tooltip_width);
+            ui.label(label);
+        });
+        response
+    }
+}
+
+pub(super) fn hover_text(ui: &Ui, response: Response, label: &str) -> Response {
+    if let Some(placement) = ui.stack().iter().find_map(|node| {
+        node.tags()
+            .get_downcast::<TooltipPlacement>("player_tooltip_placement")
+    }) {
+        placement.show(response, label)
+    } else {
+        response.on_hover_text(label)
+    }
+}
+
 pub(super) fn button(
     ui: &mut Ui,
     label: &str,
@@ -420,9 +494,7 @@ pub(super) fn button(
             if primary { 23. } else { 19. },
             selected == Some(true),
         );
-        response
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(label)
+        hover_text(ui, response, label).on_hover_cursor(egui::CursorIcon::PointingHand)
     })
     .inner
 }
@@ -485,6 +557,79 @@ pub(super) fn time(ui: &Ui, position: Pos2, alignment: Align2, label: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hovered_button_tooltips_clear_the_controller_and_timeline() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800., 480.));
+        for layout in ControlBarLayout::ALL {
+            for position in [
+                ProgressBarPosition::FollowLayout,
+                ProgressBarPosition::Top,
+                ProgressBarPosition::Bottom,
+            ] {
+                let ctx = Context::default();
+                let bar = Bar::new(screen, layout, position, false);
+                let center = bar.row().center();
+                let mut id = egui::Id::NULL;
+                let mut pos = center;
+                for frame in 0..5 {
+                    let input = egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(frame as f64),
+                        events: match frame {
+                            0 => vec![egui::Event::PointerMoved(screen.center())],
+                            1 => vec![egui::Event::PointerMoved(pos)],
+                            _ => vec![],
+                        },
+                        ..Default::default()
+                    };
+                    ctx.run_ui(input, |ui| {
+                        let mut controls = ui.new_child(
+                            UiBuilder::new().max_rect(bar.rect).ui_stack_info(
+                                TooltipPlacement::new(bar.rect, bar.detached_timeline, screen)
+                                    .scope(),
+                            ),
+                        );
+                        controls.set_clip_rect(bar.rect);
+                        let mut row = group(
+                            &mut controls,
+                            "actions",
+                            bar.row(),
+                            center.x - BUTTON_WIDTH * 0.5,
+                        );
+                        let response = button(
+                            &mut row,
+                            "Playback settings",
+                            Some(Icon::Settings),
+                            true,
+                            None,
+                            false,
+                        );
+                        id = response.id;
+                        pos = response.rect.center();
+                    })
+                    .drop_without_applying_deltas();
+                }
+                let tip = ctx
+                    .memory(|m| m.area_rect(egui::Tooltip::tooltip_id(id, 0)))
+                    .expect("visible tooltip");
+                assert!(screen.contains_rect(tip));
+                assert!(
+                    !bar.rect.intersects(tip),
+                    "{layout:?} {position:?}: {tip:?}"
+                );
+                assert!(
+                    bar.detached_timeline
+                        .is_none_or(|strip| !strip.intersects(tip))
+                );
+                if bar.rect.center().y < screen.center().y {
+                    assert!(tip.top() >= bar.rect.bottom());
+                } else {
+                    assert!(tip.bottom() <= bar.rect.top());
+                }
+            }
+        }
+    }
 
     #[test]
     fn play_and_next_share_the_controller_hover_highlight() {
