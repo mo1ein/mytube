@@ -33,10 +33,54 @@ use crate::player::options::{
 
 const WATCH_MARGIN: f32 = 16.;
 const MIN_CONTROLS_WIDTH: f32 = 550.0;
-const CONTROLS_EXIT: Duration = Duration::from_millis(300);
-const CONTROLS_FADE: Duration = Duration::from_millis(140);
+const CONTROLS_FADE: Duration = Duration::from_millis(480);
 const CLASSIC_VOLUME_ID: &str = "classic_volume_slider";
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+struct ControlsVisibility {
+    hide_at: Option<f64>,
+    pointer_inside: bool,
+    held_open: bool,
+}
+
+impl ControlsVisibility {
+    fn reveal(&mut self, now: f64, delay_ms: u32) {
+        self.hide_at = Some(now + f64::from(delay_ms) / 1000.);
+    }
+
+    fn opacity(&mut self, ctx: &Context, inside: bool, hold: bool, delay_ms: u32) -> f32 {
+        let (now, moved) = ctx.input(|i| {
+            (
+                i.time,
+                i.pointer.delta() != egui::Vec2::ZERO || i.pointer.any_pressed(),
+            )
+        });
+        // Leaving a button, drag or menu starts a fresh idle interval even if the
+        // window has not repainted since the pointer came to rest on that control.
+        if hold || self.held_open || (inside && (!self.pointer_inside || moved)) {
+            self.reveal(now, delay_ms);
+        }
+        self.held_open = hold;
+        self.pointer_inside = inside;
+        if hold {
+            return 1.;
+        }
+        let Some(hide_at) = self.hide_at else {
+            return 0.;
+        };
+        if now < hide_at {
+            ctx.request_repaint_after(Duration::from_secs_f64(hide_at - now));
+            return 1.;
+        }
+        let progress = ((now - hide_at) / CONTROLS_FADE.as_secs_f64()) as f32;
+        if progress >= 1. {
+            return 0.;
+        }
+        ctx.request_repaint();
+        1. - progress * progress * (3. - 2. * progress)
+    }
+}
 
 #[derive(Default)]
 struct Checkpoint {
@@ -253,8 +297,8 @@ pub struct Watch {
     toggle_playlist: bool,
     chapters_tab: bool,
     reveal_playlist_item: bool,
-    controls_until: Instant,
-    pointer_inside: bool,
+    controls_visibility: ControlsVisibility,
+    mini_visibility: ControlsVisibility,
     window_state: Option<(bool, bool)>,
     caption_position: u8,
     fullscreen: bool,
@@ -313,8 +357,8 @@ impl Watch {
             toggle_playlist: false,
             chapters_tab: false,
             reveal_playlist_item: true,
-            controls_until: Instant::now(),
-            pointer_inside: false,
+            controls_visibility: Default::default(),
+            mini_visibility: Default::default(),
             window_state: None,
             caption_position: 100,
             fullscreen: false,
@@ -760,7 +804,8 @@ impl Watch {
         }
         self.seeking.reset();
         self.cancel_preview(service);
-        self.pointer_inside = false;
+        self.controls_visibility = Default::default();
+        self.mini_visibility = Default::default();
         self.reveal_controls();
         self.end_handled = false;
         self.last_paused = None;
@@ -987,8 +1032,8 @@ impl Watch {
     }
 
     fn reveal_controls(&mut self) {
-        self.controls_until =
-            Instant::now() + Duration::from_millis(self.prefs.hide_delay_ms.into());
+        self.controls_visibility
+            .reveal(self.ctx.input(|i| i.time), self.prefs.hide_delay_ms);
         self.ctx.request_repaint();
     }
 
@@ -1503,28 +1548,15 @@ impl Watch {
         let controls = bar.rect.intersect(player);
         let strip = bar.detached_timeline.map(|rect| rect.intersect(player));
         let panels = || std::iter::once(controls).chain(strip);
-        let (focused, pointer_moved, control_pressed) = ui.input(|input| {
-            let pointer = &input.pointer;
-            let control_pressed = pointer.any_down()
-                && pointer
+        let control_pressed = ui.input(|input| {
+            input.pointer.any_down()
+                && input
+                    .pointer
                     .press_origin()
-                    .is_some_and(|origin| panels().any(|panel| panel.contains(origin)));
-            (
-                input.focused,
-                pointer.delta() != egui::Vec2::ZERO,
-                control_pressed,
-            )
+                    .is_some_and(|origin| panels().any(|panel| panel.contains(origin)))
         });
-        let now = Instant::now();
-        let pointer_inside = focused && ui.rect_contains_pointer(player);
-        if self.pointer_inside && !pointer_inside {
-            self.controls_until = self.controls_until.min(now + CONTROLS_EXIT);
-        }
-        let pointer_engaged = pointer_inside
-            && (!self.pointer_inside
-                || pointer_moved
-                || panels().any(|panel| ui.rect_contains_pointer(panel)));
-        self.pointer_inside = pointer_inside;
+        let pointer_inside = ui.input(|i| i.focused) && ui.rect_contains_pointer(player);
+        let over_controls = pointer_inside && panels().any(|panel| ui.rect_contains_pointer(panel));
         let control_focused = ui
             .memory(|memory| memory.focused())
             .and_then(|id| ui.ctx().read_response(id))
@@ -1538,28 +1570,14 @@ impl Watch {
             || surface_scrubbing
             || control_pressed
             || control_focused
-            || pointer_engaged
+            || over_controls
             || egui::Popup::is_any_open(ui.ctx());
-        if engaged {
-            self.controls_until = now + Duration::from_millis(self.prefs.hide_delay_ms.into());
-        }
-        let opacity =
-            if !self.prefs.auto_hide || engaged || state.paused || state.ended || !state.ready {
-                1.0
-            } else if now < self.controls_until {
-                ui.ctx().request_repaint_after(self.controls_until - now);
-                1.0
-            } else if self.prefs.reduce_motion || theme::solid_glass(ui.ctx()) {
-                0.0
-            } else {
-                let progress = ((now - self.controls_until).as_secs_f32()
-                    / CONTROLS_FADE.as_secs_f32())
-                .min(1.0);
-                if progress < 1.0 {
-                    ui.ctx().request_repaint_after(Duration::from_millis(16));
-                }
-                1.0 - progress * progress * (3.0 - 2.0 * progress)
-            };
+        let opacity = self.controls_visibility.opacity(
+            ui.ctx(),
+            pointer_inside,
+            engaged || !self.prefs.auto_hide || state.ended || !state.ready,
+            self.prefs.hide_delay_ms,
+        );
         let show_controls = opacity > 0.0 && ui.is_rect_visible(controls);
         let visible_strip = strip.filter(|rect| opacity > 0.0 && ui.is_rect_visible(*rect));
         if self.prefs.wheel_volume || self.prefs.wheel_seek {
@@ -1922,19 +1940,29 @@ impl Watch {
         let strip = control_bar::mini_timeline(rect, layout, position);
         let top = control_bar::mini_timeline_at_top(layout, position);
         let material = DisplayMaterial::current(ui.ctx());
-        let show_controls = mini_controls_visible(
-            ui,
-            rect,
-            self.prefs.auto_hide,
-            self.prefs.hide_delay_ms,
-            self.seeking.drag.is_some(),
-        );
         let actions = mini_actions(rect);
-        let over_picture = ui.rect_contains_pointer(rect)
-            && !ui.rect_contains_pointer(strip)
-            && !actions
+        let over_controls = ui.rect_contains_pointer(strip)
+            || actions
                 .iter()
                 .any(|&action| ui.rect_contains_pointer(action));
+        let inside = ui.rect_contains_pointer(rect);
+        let focused = ui
+            .memory(|memory| memory.focused())
+            .and_then(|id| ui.ctx().read_response(id))
+            .is_some_and(|response| {
+                response.has_focus()
+                    && response.layer_id == ui.layer_id()
+                    && rect.contains_rect(response.rect)
+            });
+        let hold = self.seeking.drag.is_some()
+            || focused
+            || (inside
+                && (!self.prefs.auto_hide || over_controls || ui.input(|i| i.pointer.any_down())));
+        let opacity =
+            self.mini_visibility
+                .opacity(ui.ctx(), inside, hold, self.prefs.hide_delay_ms);
+        let show_controls = opacity > 0.;
+        let over_picture = inside && !over_controls;
         let show_indicator =
             can_toggle && show_controls && over_picture && self.seeking.drag.is_none();
         let glass_indicator = show_indicator
@@ -1950,7 +1978,7 @@ impl Watch {
             rect: bounds,
             radius: bounds.height() / 2.,
             frosted: false,
-            opacity: 1.,
+            opacity,
             symbol: Some(glyph),
         };
         let mask = self.video_mask(rect);
@@ -1961,7 +1989,7 @@ impl Watch {
             state,
             [
                 show_controls
-                    .then(|| control_bar::timeline_glass(layout, material, strip, 1.))
+                    .then(|| control_bar::timeline_glass(layout, material, strip, opacity))
                     .flatten(),
                 glass_indicator.then(|| {
                     material_button(indicator, if paused { "play.fill" } else { "pause.fill" })
@@ -1970,6 +1998,13 @@ impl Watch {
             (top && show_controls).then_some(strip),
         );
         let native_symbols = glass_indicator && self.native_media_symbols(ui);
+        let mut overlay = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("mini_controls")
+                .max_rect(rect),
+        );
+        overlay.multiply_opacity(opacity);
+        let ui = &mut overlay;
         if can_toggle {
             let paused = state.paused || state.ended;
             let label = if paused { "Play video" } else { "Pause video" };
@@ -2701,7 +2736,7 @@ impl Watch {
                 .is_some_and(|last| last != state.paused)
         {
             self.playback_flash = Some((state.paused, Instant::now()));
-            self.reveal_controls();
+            self.ctx.request_repaint();
         }
     }
 
@@ -3399,48 +3434,6 @@ impl Watch {
             }
         }
     }
-}
-
-fn mini_controls_visible(
-    ui: &Ui,
-    video: Rect,
-    auto_hide: bool,
-    delay_ms: u32,
-    dragging: bool,
-) -> bool {
-    let focused = ui
-        .memory(|memory| memory.focused())
-        .and_then(|id| ui.ctx().read_response(id))
-        .is_some_and(|response| {
-            response.has_focus()
-                && response.layer_id == ui.layer_id()
-                && video.contains_rect(response.rect)
-        });
-    if dragging || focused {
-        return true;
-    }
-    if ui.ctx().pointer_hover_pos().is_none() || !ui.rect_contains_pointer(video) {
-        return false;
-    }
-    let (idle, down) = ui.input(|input| {
-        let pointer = &input.pointer;
-        (
-            pointer
-                .time_since_last_movement()
-                .min(pointer.time_since_last_click()),
-            pointer.any_down(),
-        )
-    });
-    if !auto_hide || down {
-        return true;
-    }
-    let remaining = delay_ms as f32 / 1000. - idle;
-    if remaining > 0. {
-        ui.ctx()
-            .request_repaint_after(Duration::from_secs_f32(remaining));
-        return true;
-    }
-    false
 }
 
 fn mini_actions(video: Rect) -> [Rect; 2] {
@@ -5702,6 +5695,44 @@ fn video_surface_scrubbing_requires_a_pull_up_to_open_the_filmstrip() {
 
 #[cfg(test)]
 #[test]
+fn control_bar_fades_after_idle_and_restarts_the_delay_after_interaction() {
+    let ctx = Context::default();
+    let mut visibility = ControlsVisibility::default();
+    let mut sample = |time, inside, hold, pointer: Option<Pos2>| {
+        let mut opacity = 0.;
+        ctx.run_ui(
+            egui::RawInput {
+                time: Some(time),
+                events: pointer.into_iter().map(egui::Event::PointerMoved).collect(),
+                ..Default::default()
+            },
+            |ui| {
+                opacity = visibility.opacity(
+                    ui.ctx(),
+                    inside,
+                    hold,
+                    crate::player::options::DEFAULT_HIDE_DELAY_MS,
+                )
+            },
+        )
+        .drop_without_applying_deltas();
+        opacity
+    };
+    assert_eq!(sample(0., false, false, None), 0.);
+    assert_eq!(sample(1., true, false, Some(pos2(10., 10.))), 1.);
+    assert_eq!(sample(3., true, false, Some(pos2(20., 10.))), 1.);
+    assert_eq!(sample(5.49, true, false, None), 1.);
+    assert!((sample(5.74, true, false, None) - 0.5).abs() < 0.01);
+    assert_eq!(sample(5.99, true, false, None), 0.);
+    assert_eq!(sample(9., true, true, None), 1.);
+    assert_eq!(sample(15., false, false, None), 1.);
+    assert_eq!(sample(17.49, false, false, None), 1.);
+    assert!((sample(17.74, false, false, None) - 0.5).abs() < 0.01);
+    assert_eq!(sample(17.99, false, false, None), 0.);
+}
+
+#[cfg(test)]
+#[test]
 fn mini_controls_follow_pointer_activity_in_both_viewports_and_all_themes() {
     let ctx = Context::default();
     let service = Service::start_with(ctx.clone(), || anyhow::bail!("isolated mini player test"));
@@ -5711,10 +5742,12 @@ fn mini_controls_follow_pointer_activity_in_both_viewports_and_all_themes() {
     let actions = mini_actions(player);
     for viewport_id in [egui::ViewportId::ROOT, Watch::pip_id()] {
         for (index, style) in InterfaceTheme::ALL.into_iter().enumerate() {
+            watch.mini_visibility = Default::default();
             watch.restore_preferences(PlayerPreferences {
                 interface_theme: style,
                 auto_hide: true,
                 hide_delay_ms: 400,
+                reduce_motion: true,
                 ..Default::default()
             });
             let mut draw = |time, events| {
@@ -5760,6 +5793,7 @@ fn mini_controls_follow_pointer_activity_in_both_viewports_and_all_themes() {
                 draw(0.1, vec![egui::Event::PointerMoved(player.center())]),
                 [true; 2]
             );
+            assert_eq!(draw(0.74, vec![]), [true; 2]);
             assert_eq!(draw(1., vec![]), [false; 2]);
             assert_eq!(
                 draw(
@@ -5768,11 +5802,12 @@ fn mini_controls_follow_pointer_activity_in_both_viewports_and_all_themes() {
                 ),
                 [true; 2]
             );
-            assert_eq!(draw(1.2, vec![egui::Event::PointerGone]), [false; 2]);
+            assert_eq!(draw(1.2, vec![egui::Event::PointerGone]), [true; 2]);
             assert_eq!(
-                draw(1.3, vec![egui::Event::PointerMoved(player.center())]),
+                draw(1.3, vec![egui::Event::PointerMoved(actions[0].center())]),
                 [true; 2]
             );
+            assert_eq!(draw(1.9, vec![]), [true; 2]);
         }
     }
 }
@@ -5808,12 +5843,15 @@ fn glass_controller_order_and_autoplay_work_in_every_layout() {
         for layout in ControlBarLayout::ALL {
             watch.restore_preferences(PlayerPreferences {
                 interface_theme: style,
-                auto_hide: false,
+                auto_hide: true,
                 ..Default::default()
             });
             watch.set_control_bar_layout(layout);
             let items = ToolbarItem::controller_items(&watch.prefs.toolbar, true, false);
             assert_eq!(items, [Autoplay, Mini, Captions, Gear, Theater, Fullscreen]);
+            let mut playback = Playback::default();
+            playback.ready = true;
+            playback.paused = style == InterfaceTheme::LiquidGlass;
             let frame = |watch: &mut Watch, events| {
                 let mut center = Pos2::ZERO;
                 ctx.run_ui(
@@ -5834,7 +5872,7 @@ fn glass_controller_order_and_autoplay_work_in_every_layout() {
                         );
                         watch.player_surface(
                             ui,
-                            &Playback::default(),
+                            &playback,
                             &Queue::default(),
                             &service,
                             &[],
@@ -5846,6 +5884,13 @@ fn glass_controller_order_and_autoplay_work_in_every_layout() {
                 center
             };
             let pos = frame(&mut watch, vec![]);
+            frame(&mut watch, vec![egui::Event::PointerMoved(pos)]);
+            watch.controls_visibility.hide_at = Some(f64::NEG_INFINITY);
+            frame(&mut watch, vec![]);
+            assert!(
+                watch.controls_visibility.hide_at.unwrap() > ctx.input(|i| i.time),
+                "{style:?} {layout:?}"
+            );
             for pressed in [true, false] {
                 frame(
                     &mut watch,
@@ -6224,4 +6269,20 @@ fn checkpoints_follow_confirmed_playback_and_clear_once_at_eof() {
         checkpoint.update(&state, now + Duration::from_secs(9), true),
         None
     );
+}
+
+#[cfg(test)]
+#[test]
+fn play_pause_feedback_does_not_extend_the_controls_timer() {
+    let mut watch = Watch::new(Context::default(), None);
+    let deadline = watch.controls_visibility.hide_at;
+    let mut state = Playback::default();
+    state.ready = true;
+    watch.update_playback_flash(&state);
+    for paused in [true, false] {
+        state.paused = paused;
+        watch.update_playback_flash(&state);
+        assert_eq!(watch.playback_flash.unwrap().0, paused);
+        assert_eq!(watch.controls_visibility.hide_at, deadline);
+    }
 }
