@@ -25,6 +25,7 @@ MYTUBE_WINDOWS
 set -eu
 
 cleanup() {
+    if [ -n "$lock" ]; then rm -f "$lock"; fi
     if [ -n "$mountpoint" ]; then
         if [ "$use_diskutil" = yes ]; then
             diskutil eject "$mountpoint" || return 1
@@ -56,13 +57,105 @@ download() {
     curl --fail --location --show-error "$@" --retry 2 "$url" -o "$work/$asset"
 }
 
+latest_version() {
+    releases=https://github.com/mo1ein/mytube/releases
+    latest=$(curl --disable --fail --silent --show-error --head --location \
+        --proto '=https' --proto-redir '=https' --max-time 30 --retry 2 \
+        --output /dev/null --write-out '%{url_effective}' "$releases/latest") || return 1
+    case "$latest" in
+        "$releases"/tag/v*) version=${latest#"$releases/tag/v"} ;;
+        *) return 1 ;;
+    esac
+    printf '%s\n' "$version" | /usr/bin/grep -Ex '[0-9]+\.[0-9]+\.[0-9]+'
+}
+
+is_mytube_app() {
+    [ ! -L "$1" ] && [ -d "$1" ] &&
+        [ "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$1/Contents/Info.plist" 2>/dev/null)" = app.mytube.desktop ]
+}
+
+macos_install() {
+    source=$1
+    user_dir=${MYTUBE_APPLICATIONS_DIR:-"$HOME/Applications"}
+    user_app="$user_dir/MyTube.app"
+    system_app="${MYTUBE_SYSTEM_APPLICATIONS_DIR:-/Applications}/MyTube.app"
+    # A custom directory is an isolated installation unless a second directory is provided.
+    if [ "${MYTUBE_APPLICATIONS_DIR:-}" ] && [ -z "${MYTUBE_SYSTEM_APPLICATIONS_DIR:-}" ]; then
+        system_app=$user_app
+    fi
+    mkdir -p "$user_dir"
+    if ! /usr/bin/shlock -p "$$" -f "$user_dir/.mytube-install.lock"; then
+        echo 'Another MyTube installer is running.' >&2
+        return 1
+    fi
+    lock="$user_dir/.mytube-install.lock"
+
+    destination=${MYTUBE_UPDATE_DESTINATION:-}
+    if [ -z "$destination" ]; then
+        if is_mytube_app "$system_app"; then destination=$system_app; else destination=$user_app; fi
+    fi
+    if { [ -e "$destination" ] || [ -L "$destination" ]; } && ! is_mytube_app "$destination"; then
+        echo "A different app already exists at $destination" >&2
+        return 1
+    fi
+    duplicate=
+    if [ ! "$user_app" -ef "$system_app" ]; then
+        if [ "$destination" -ef "$system_app" ] && is_mytube_app "$user_app"; then
+            duplicate=$user_app
+        elif [ "$destination" -ef "$user_app" ] && is_mytube_app "$system_app"; then
+            duplicate=$system_app
+        fi
+    fi
+
+    stage=$(mktemp -d "$(dirname "$destination")/.mytube.XXXXXX")
+    /usr/bin/ditto "$source" "$stage/MyTube.app"
+    /usr/bin/codesign --verify --deep --strict "$stage/MyTube.app"
+    if ! is_mytube_app "$stage/MyTube.app"; then
+        echo 'The installer does not contain a MyTube app.' >&2
+        return 1
+    fi
+    incoming=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$stage/MyTube.app/Contents/Info.plist")
+    for app in "$destination" "$duplicate"; do
+        if ! is_mytube_app "$app"; then continue; fi
+        installed=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Contents/Info.plist")
+        newest=$(printf '%s\n' "$incoming" "$installed" | LC_ALL=C /usr/bin/sort -V | tail -n 1)
+        if [ "$incoming" != "$newest" ]; then
+            printf 'MyTube %s is already installed at %s. Download the latest release before reinstalling.\n' "$installed" "$app" >&2
+            return 1
+        fi
+    done
+    if [ -n "$duplicate" ] && [ ! -w "$(dirname "$duplicate")" ]; then
+        echo "The installer does not have permission to move $duplicate to Trash." >&2
+        return 1
+    fi
+
+    # Replace the complete bundle before moving any duplicate to Trash.
+    /usr/bin/osascript -l JavaScript - "$stage/MyTube.app" "$destination" "$duplicate" <<'INSTALL_APP'
+ObjC.import('Foundation')
+function run([source, destination, duplicate]) {
+    const files = $.NSFileManager.defaultManager
+    const app = $.NSURL.fileURLWithPath(source)
+    const target = $.NSURL.fileURLWithPath(destination)
+    const error = Ref()
+    const installed = files.fileExistsAtPath(destination)
+        ? files.replaceItemAtURLWithItemAtURLBackupItemNameOptionsResultingItemURLError(target, app, $(), 0, Ref(), error)
+        : files.moveItemAtURLToURLError(app, target, error)
+    if (!installed) throw Error(ObjC.unwrap(error[0].localizedDescription))
+    if (duplicate && !files.trashItemAtURLResultingItemURLError($.NSURL.fileURLWithPath(duplicate), Ref(), Ref())) {
+        throw Error(`Installed ${destination}, but could not move ${duplicate} to Trash`)
+    }
+}
+INSTALL_APP
+    printf 'Installed %s (%s)\n' "$destination" "$incoming"
+}
+
 # Bash reads the entire function before running a streamed installer.
 install_mytube() {
     version=$(printf '%s\n' "$windows_stub" | sed -n 's/^set "MYTUBE_VERSION=\([^"]*\)".*/\1/p')
-    release=${MYTUBE_RELEASE:-"https://github.com/mo1ein/mytube/releases/download/v$version"}
     work=$(mktemp -d)
     mountpoint=
     stage=
+    lock=
     trap cleanup EXIT
     trap 'exit 1' HUP INT TERM
     case "$(uname -s)" in
@@ -70,6 +163,13 @@ install_mytube() {
             if [ "$(uname -m)" != arm64 ] && [ "$(sysctl -in sysctl.proc_translated 2>/dev/null)" != 1 ]; then
                 echo "MyTube requires an Apple silicon Mac." >&2
                 exit 1
+            fi
+            if [ "${MYTUBE_INSTALL_APP:-}" ] && [ -z "${MYTUBE_UPDATE_DMG:-}" ]; then
+                macos_install "$MYTUBE_INSTALL_APP"
+                return
+            fi
+            if [ -z "${MYTUBE_RELEASE:-}${MYTUBE_UPDATE_DMG:-}" ]; then
+                version=$(latest_version) || { echo 'Could not find the latest MyTube release.' >&2; exit 1; }
             fi
             asset="mytube-$version-macos-arm64.dmg"
             ;;
@@ -91,6 +191,7 @@ install_mytube() {
         *) echo "MyTube supports macOS, Windows x64, and x86-64 Debian/Ubuntu." >&2; exit 1 ;;
     esac
 
+    release=${MYTUBE_RELEASE:-"https://github.com/mo1ein/mytube/releases/download/v$version"}
     image="$work/$asset"
     if [ "${MYTUBE_UPDATE_DMG:-}" ] && [ "${asset##*.}" = dmg ]; then
         image=$MYTUBE_UPDATE_DMG
@@ -109,34 +210,7 @@ install_mytube() {
                 hdiutil attach -readonly -nobrowse -mountpoint "$work/volume" "$image"
             fi
             mountpoint="$work/volume"
-            applications=${MYTUBE_APPLICATIONS_DIR:-"$HOME/Applications"}
-            destination=${MYTUBE_UPDATE_DESTINATION:-"$applications/MyTube.app"}
-            mkdir -p "$applications"
-            stage=$(mktemp -d "$applications/.mytube.XXXXXX")
-            /usr/bin/ditto "$mountpoint/MyTube.app" "$stage/MyTube.app"
-            /usr/bin/codesign --verify --deep --strict "$stage/MyTube.app"
-            if [ -e "$destination" ] || [ -L "$destination" ]; then
-                bundle_id=$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$destination/Contents/Info.plist" 2>/dev/null || true)
-                if [ -L "$destination" ] || [ "$bundle_id" != app.mytube.desktop ]; then
-                    echo "A different app already exists at $destination" >&2
-                    exit 1
-                fi
-            fi
-            # Replace the complete bundle on upgrade, including any removed libraries.
-            /usr/bin/osascript -l JavaScript - "$stage/MyTube.app" "$destination" <<'INSTALL_APP'
-ObjC.import('Foundation')
-function run([source, destination]) {
-    const files = $.NSFileManager.defaultManager
-    const app = $.NSURL.fileURLWithPath(source)
-    const target = $.NSURL.fileURLWithPath(destination)
-    const error = Ref()
-    const installed = files.fileExistsAtPath(destination)
-        ? files.replaceItemAtURLWithItemAtURLBackupItemNameOptionsResultingItemURLError(target, app, $(), 0, Ref(), error)
-        : files.moveItemAtURLToURLError(app, target, error)
-    if (!installed) throw Error(ObjC.unwrap(error[0].localizedDescription))
-}
-INSTALL_APP
-            printf 'Installed %s\n' "$destination"
+            macos_install "$mountpoint/MyTube.app"
             ;;
         *.deb)
             if [ "$(id -u)" -eq 0 ]; then

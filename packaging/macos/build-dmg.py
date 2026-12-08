@@ -1,4 +1,4 @@
-"""Build a drag-installable disk image from the signed MyTube app bundle."""
+"""Build the macOS installer disk image from the signed MyTube app bundle."""
 
 import os
 from pathlib import Path
@@ -100,7 +100,9 @@ def build(app, dmg):
         bundle_runtime(bundled)
         run("codesign", "--force", "--sign", "-", "--timestamp=none", bundled)
         run("codesign", "--verify", "--deep", "--strict", bundled)
-        (stage / "Applications").symlink_to("/Applications")
+        scripts = Path(__file__).resolve().parent
+        shutil.copy2(scripts / "Install MyTube.command", stage)
+        shutil.copy2(scripts.parent / "install.sh", stage / ".install.sh")
         image = Path(work) / "MyTube.dmg"
         run("hdiutil", "create", "-volname", "MyTube", "-format", "ULMO",
             "-srcfolder", stage, image)
