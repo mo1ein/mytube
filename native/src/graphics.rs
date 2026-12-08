@@ -92,9 +92,16 @@ pub fn run_native<A: DesktopApp + 'static>(
                 .clone()
                 .zip(cc.gl.clone())
                 .map(|(lookup, owner)| GlProc { lookup, owner });
+            #[cfg(not(target_os = "macos"))]
+            let backdrop = cc
+                .gl
+                .clone()
+                .map(|owner| crate::backdrop::Backdrop::install(&cc.egui_ctx, owner));
             Ok(Box::new(EframeApp {
                 app: create(&cc.egui_ctx, loader),
                 owner: cc.gl.clone(),
+                #[cfg(not(target_os = "macos"))]
+                backdrop,
             }))
         }),
     )
@@ -103,6 +110,8 @@ pub fn run_native<A: DesktopApp + 'static>(
 struct EframeApp<A> {
     app: A,
     owner: Option<Arc<glow::Context>>,
+    #[cfg(not(target_os = "macos"))]
+    backdrop: Option<Arc<crate::backdrop::Backdrop>>,
 }
 
 impl<A: DesktopApp> eframe::App for EframeApp<A> {
@@ -132,5 +141,9 @@ impl<A: DesktopApp> eframe::App for EframeApp<A> {
                 unsafe { CurrentGl::from_current(owner, None) }
             });
         self.app.on_exit(current.as_ref());
+        #[cfg(not(target_os = "macos"))]
+        if let Some((backdrop, current)) = self.backdrop.as_ref().zip(current.as_ref()) {
+            backdrop.shutdown(current);
+        }
     }
 }

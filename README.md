@@ -3,7 +3,7 @@
 <p align="center">A YouTube-style home for the videos on your device.</p>
 
 <p align="center">
-  <a href="https://github.com/mo1ein/mytube/releases/download/v1.2.0/mytube-1.2.0-macos-arm64.dmg"><img src="https://img.shields.io/badge/macOS-222222?style=for-the-badge&amp;logo=apple&amp;logoColor=white" alt="Download for Apple silicon"></a>
+  <a href="https://github.com/mo1ein/mytube/releases/latest"><img src="https://img.shields.io/badge/macOS-222222?style=for-the-badge&amp;logo=apple&amp;logoColor=white" alt="Download the latest release for Apple silicon"></a>
   <a href="#linux"><img src="https://img.shields.io/badge/Linux-FCC624?style=for-the-badge&amp;logo=linux&amp;logoColor=black" alt="Install on Linux"></a>
   <a href="#windows"><img src="https://img.shields.io/badge/Windows-0078D4?style=for-the-badge" alt="Install on Windows"></a>
 </p>
@@ -33,7 +33,7 @@
 curl -fsSL https://raw.githubusercontent.com/mo1ein/mytube/main/packaging/install.sh | bash
 ```
 
-You can also download the installer for your platform from [GitHub Releases](https://github.com/mo1ein/mytube/releases).
+You can also download the installer for your platform from the [latest GitHub release](https://github.com/mo1ein/mytube/releases/latest). On Apple silicon, open the `.dmg` and run **Install MyTube.command**. The installer upgrades an existing copy in place and moves a duplicate in the other Applications folder to Trash.
 
 Installed copies check GitHub for new stable releases. Choose **Update** in the notification to install the new version in place and restart MyTube, or **View releases** to read the release notes.
 

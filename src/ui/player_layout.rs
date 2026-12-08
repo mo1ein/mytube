@@ -88,6 +88,7 @@ pub(super) fn sidebar(
             } else {
                 ui.visuals().panel_fill
             };
+            #[cfg(target_os = "macos")]
             ui.painter().rect_filled(
                 rect,
                 radius,
@@ -97,6 +98,12 @@ pub(super) fn sidebar(
                     fill
                 },
             );
+            #[cfg(not(target_os = "macos"))]
+            if glass && super::theme::glass_strength(ctx) > 0 {
+                super::portable_glass::surface(ui, rect, radius, fill);
+            } else {
+                ui.painter().rect_filled(rect, radius, fill);
+            }
             if outlined {
                 ui.painter().rect_stroke(
                     rect,

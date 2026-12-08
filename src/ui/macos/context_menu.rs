@@ -68,6 +68,7 @@ impl MenuHost {
             Some(Icon::Folder) => "folder",
             Some(Icon::External) => "arrow.up.right.square",
             Some(Icon::Refresh) => "arrow.clockwise",
+            Some(Icon::Clock) => "clock",
             Some(Icon::Filter) => "slider.horizontal.3",
             Some(Icon::Plus) => "plus",
             _ => return false,

@@ -202,13 +202,7 @@ pub fn install(release: &Release, destination: &Path) -> Result<()> {
         run(Command::new("/bin/sh")
             .arg(script)
             .env("MYTUBE_UPDATE_DMG", asset)
-            .env("MYTUBE_UPDATE_DESTINATION", destination)
-            .env(
-                "MYTUBE_APPLICATIONS_DIR",
-                destination
-                    .parent()
-                    .context("Missing Applications directory")?,
-            ))?;
+            .env("MYTUBE_UPDATE_DESTINATION", destination))?;
         let _ = RESTART.set(destination.to_owned());
     }
     #[cfg(target_os = "linux")]

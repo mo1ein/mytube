@@ -246,7 +246,7 @@ jobs:
           if grep -Fq 'macos-$arch.zip' packaging/install.sh; then
             ditto -c -k --norsrc --noextattr target/install/macos "target/install/$PACKAGE_NAME.zip"
           fi
-      - name: Test drag installation and launch
+      - name: Test macOS installation and launch
         run: &macos-smoke |
           set -euo pipefail
           export MYTUBE_APPLICATIONS_DIR="$RUNNER_TEMP/Applications"
@@ -254,14 +254,31 @@ jobs:
           mkdir -p "$RUNNER_TEMP/volume" "$MYTUBE_APPLICATIONS_DIR"
           hdiutil attach -readonly -nobrowse -mountpoint "$RUNNER_TEMP/volume" target/install/*-macos-arm64.dmg
           trap 'hdiutil detach "$RUNNER_TEMP/volume"' EXIT
-          test "$(readlink "$RUNNER_TEMP/volume/Applications")" = /Applications
-          ditto "$RUNNER_TEMP/volume/MyTube.app" "$MYTUBE_APPLICATIONS_DIR/MyTube.app"
+          if [[ -x "$RUNNER_TEMP/volume/Install MyTube.command" ]]; then
+            export MYTUBE_SYSTEM_APPLICATIONS_DIR="$RUNNER_TEMP/System Applications"
+            mkdir -p "$MYTUBE_SYSTEM_APPLICATIONS_DIR"
+            ditto "$RUNNER_TEMP/volume/MyTube.app" "$MYTUBE_SYSTEM_APPLICATIONS_DIR/MyTube.app"
+            ditto "$RUNNER_TEMP/volume/MyTube.app" "$MYTUBE_APPLICATIONS_DIR/MyTube.app"
+            "$RUNNER_TEMP/volume/Install MyTube.command"
+            test -x "$MYTUBE_SYSTEM_APPLICATIONS_DIR/MyTube.app/Contents/MacOS/mytube"
+            test ! -e "$MYTUBE_APPLICATIONS_DIR/MyTube.app"
+            curl -fsSL "file://$PWD/packaging/install.sh" | bash
+            test ! -e "$MYTUBE_APPLICATIONS_DIR/MyTube.app"
+            mv "$MYTUBE_SYSTEM_APPLICATIONS_DIR/MyTube.app" "$MYTUBE_APPLICATIONS_DIR/MyTube.app"
+          else
+            # Keep verification available for older tags with drag-install images.
+            test "$(readlink "$RUNNER_TEMP/volume/Applications")" = /Applications
+            ditto "$RUNNER_TEMP/volume/MyTube.app" "$MYTUBE_APPLICATIONS_DIR/MyTube.app"
+          fi
           hdiutil detach "$RUNNER_TEMP/volume"
           trap - EXIT
           if grep -Fq 'packaging/install.sh | bash' README.md; then
             curl -fsSL "file://$PWD/packaging/install.sh" | bash
           elif grep -Fq 'macos-arm64.dmg' packaging/install.sh; then
             sh packaging/install.sh
+          fi
+          if [[ -n "${MYTUBE_SYSTEM_APPLICATIONS_DIR:-}" ]]; then
+            test ! -e "$MYTUBE_SYSTEM_APPLICATIONS_DIR/MyTube.app"
           fi
           bin="$MYTUBE_APPLICATIONS_DIR/MyTube.app/Contents/MacOS"
           codesign --verify --deep --strict "$MYTUBE_APPLICATIONS_DIR/MyTube.app"
@@ -316,7 +333,7 @@ jobs:
         run: |
           version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml)
           gh run download "$GITHUB_RUN_ID" --name "mytube-$version-macos-arm64" --dir target/install
-      - name: Test drag installation and launch on macOS 26
+      - name: Test macOS installation and launch on macOS 26
         run: *macos-smoke
 
   release:
@@ -333,6 +350,11 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
       - name: Download verified installers
         run: gh run download "$GITHUB_RUN_ID" --pattern 'mytube-*' --dir installers
       - name: Publish release assets
@@ -354,7 +376,9 @@ jobs:
           done
 
           if ! release=$(gh release view "$RELEASE_TAG" --json assets,isDraft); then
-            gh release create "$RELEASE_TAG" "${assets[@]}" --verify-tag --title "MyTube $RELEASE_TAG" --generate-notes
+            notes="$RUNNER_TEMP/mytube-release-notes.md"
+            python3 packaging/release-notes.py "$RELEASE_TAG" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" > "$notes"
+            gh release create "$RELEASE_TAG" "${assets[@]}" --verify-tag --title "MyTube $RELEASE_TAG" --notes-file "$notes"
             exit 0
           fi
 

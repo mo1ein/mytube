@@ -220,14 +220,14 @@ impl VideoRenderer {
     }
 }
 
-struct Buffer {
-    id: glow::Framebuffer,
-    texture: glow::Texture,
-    size: (i32, i32),
+pub(super) struct Buffer {
+    pub id: glow::Framebuffer,
+    pub texture: glow::Texture,
+    pub size: (i32, i32),
 }
 
 impl Buffer {
-    fn new(current: &CurrentGl<'_>, size: (i32, i32)) -> Result<Self> {
+    pub fn new(current: &CurrentGl<'_>, size: (i32, i32)) -> Result<Self> {
         let gl = current.context();
         // SAFETY: The token guarantees a current context and these names are
         // created and used exclusively by this renderer on that context.
@@ -235,7 +235,7 @@ impl Buffer {
             let max = gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE);
             ensure!(
                 size.0 > 0 && size.1 > 0 && size.0 <= max && size.1 <= max,
-                "Video panel exceeds the GPU texture limit"
+                "Render surface exceeds the GPU texture limit"
             );
             let id = gl.create_framebuffer().map_err(anyhow::Error::msg)?;
             let texture = match gl.create_texture() {
@@ -282,13 +282,13 @@ impl Buffer {
             );
             if gl.check_framebuffer_status(glow::FRAMEBUFFER) != glow::FRAMEBUFFER_COMPLETE {
                 buffer.delete(current);
-                bail!("The GPU did not accept the playback framebuffer");
+                bail!("The GPU did not accept the framebuffer");
             }
             Ok(buffer)
         }
     }
 
-    fn delete(self, current: &CurrentGl<'_>) {
+    pub fn delete(self, current: &CurrentGl<'_>) {
         let gl = current.context();
         // SAFETY: The renderer checks the current context against its owner.
         unsafe {

@@ -195,12 +195,6 @@ impl MyTube {
         };
         let fill = if native {
             theme::glass_tint(ctx, surface)
-        } else if !cfg!(target_os = "macos")
-            && source_page
-            && theme::interface_theme(ctx).translucent()
-            && !theme::solid_glass(ctx)
-        {
-            surface.gamma_multiply(1. - 0.24 * theme::glass_amount(ctx))
         } else {
             surface
         };
@@ -209,52 +203,61 @@ impl MyTube {
         } else {
             13
         };
-        let shown = Modal::new(Id::new(id))
-            .backdrop_color(Color32::from_black_alpha(
-                if ctx.theme() == egui::Theme::Light {
-                    42
-                } else {
-                    92
-                },
-            ))
-            .frame(theme::layer(fill, 22, 18).corner_radius(radius))
-            .show(ctx, |ui| {
-                #[cfg(target_os = "macos")]
-                {
-                    // Frame::begin reserves the background shape just before its contents.
-                    frame_start =
-                        ctx.graphics_mut(|g| g.entry(ui.layer_id()).next_idx().0.saturating_sub(1));
+        let frame = theme::layer(fill, 22, 18).corner_radius(radius);
+        let modal = Modal::new(Id::new(id)).backdrop_color(Color32::from_black_alpha(
+            if ctx.theme() == egui::Theme::Light {
+                42
+            } else {
+                92
+            },
+        ));
+        let contents = |ui: &mut Ui| {
+            #[cfg(target_os = "macos")]
+            {
+                // Frame::begin reserves the background shape just before its contents.
+                frame_start =
+                    ctx.graphics_mut(|g| g.entry(ui.layer_id()).next_idx().0.saturating_sub(1));
+            }
+            ui.set_width(470.0_f32.min(ctx.content_rect().width() - 56.0));
+            if source_page {
+                theme::style_form(ui);
+            }
+            match &mut dialog {
+                Dialog::Sources => self.sources_dialog(ui, progress),
+                Dialog::Drive => self.drive_dialog(ui),
+                Dialog::StreamLink {
+                    input,
+                    focus_on_open,
+                    from_sources,
+                } => self.stream_dialog(ui, input, focus_on_open, *from_sources),
+                Dialog::Path(state) => self.path_dialog(ui, state),
+                Dialog::Collection(name, videos) => self.collection_dialog(ui, name, videos),
+                Dialog::Filters(filter) => self.filter_dialog(ui, filter),
+                Dialog::Delete(videos) => self.delete_dialog(ui, videos, false),
+                Dialog::ChooseDeleteMode(videos) => self.delete_dialog(ui, videos, true),
+                Dialog::ResolveFiles(_, _, count) => {
+                    title(
+                        ui,
+                        "Loading selection",
+                        &format!("Reading {count} selected videos."),
+                    );
+                    ui.spinner();
+                    right(ui, |ui| button(ui, "Cancel", None, Secondary).clicked())
                 }
-                ui.set_width(470.0_f32.min(ctx.content_rect().width() - 56.0));
-                if source_page {
-                    theme::style_form(ui);
-                }
-                match &mut dialog {
-                    Dialog::Sources => self.sources_dialog(ui, progress),
-                    Dialog::Drive => self.drive_dialog(ui),
-                    Dialog::StreamLink {
-                        input,
-                        focus_on_open,
-                        from_sources,
-                    } => self.stream_dialog(ui, input, focus_on_open, *from_sources),
-                    Dialog::Path(state) => self.path_dialog(ui, state),
-                    Dialog::Collection(name, videos) => self.collection_dialog(ui, name, videos),
-                    Dialog::Filters(filter) => self.filter_dialog(ui, filter),
-                    Dialog::Delete(videos) => self.delete_dialog(ui, videos, false),
-                    Dialog::ChooseDeleteMode(videos) => self.delete_dialog(ui, videos, true),
-                    Dialog::ResolveFiles(_, _, count) => {
-                        title(
-                            ui,
-                            "Loading selection",
-                            &format!("Reading {count} selected videos."),
-                        );
-                        ui.spinner();
-                        right(ui, |ui| button(ui, "Cancel", None, Secondary).clicked())
-                    }
-                    Dialog::FileErrors => self.file_errors_dialog(ui),
-                    Dialog::Media => self.media_dialog(ui),
-                }
-            });
+                Dialog::FileErrors => self.file_errors_dialog(ui),
+                Dialog::Media => self.media_dialog(ui),
+            }
+        };
+        #[cfg(target_os = "macos")]
+        let shown = modal.frame(frame).show(ctx, contents);
+        #[cfg(not(target_os = "macos"))]
+        let shown = if theme::menu_material(ctx) == super::control_bar::DisplayMaterial::Glass {
+            modal
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| theme::surface_frame(ui, frame, contents))
+        } else {
+            modal.frame(frame).show(ctx, contents)
+        };
         #[cfg(target_os = "macos")]
         if native && !shown.inner && !egui::Popup::is_any_open(ctx) {
             self.dialog_glass.dialog(
@@ -1271,69 +1274,67 @@ fn date_field(ui: &mut Ui, field: &mut String, label: &str) {
             ui.ctx()
                 .data_mut(|data| data.insert_temp(month_id, date.with_day(1).unwrap_or(date)));
         }
-        egui::Popup::menu(&calendar)
-            .style(theme::menu_style(&calendar.ctx))
-            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .show(|ui| {
-                let Some(mut month) = ui.ctx().data(|data| data.get_temp::<NaiveDate>(month_id))
-                else {
-                    return;
-                };
-                ui.set_min_width(230.0);
-                ui.horizontal(|ui| {
-                    if icon_button(ui, "Previous month", Icon::Previous, Quiet).clicked() {
-                        month = month.checked_sub_months(Months::new(1)).unwrap_or(month);
-                    }
-                    ui.add_sized(
-                        [142.0, 34.0],
-                        egui::Label::new(month.format("%B %Y").to_string()),
-                    );
-                    if icon_button(ui, "Next month", Icon::Next, Quiet).clicked() {
-                        month = month.checked_add_months(Months::new(1)).unwrap_or(month);
-                    }
-                });
-                ui.ctx().data_mut(|data| data.insert_temp(month_id, month));
-                egui::Grid::new("calendar_days")
-                    .num_columns(7)
-                    .spacing(vec2(3.0, 3.0))
-                    .show(ui, |ui| {
-                        for day in ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"] {
-                            ui.label(day);
-                        }
-                        ui.end_row();
-                        let first = i64::from(month.weekday().num_days_from_monday());
-                        for cell in 0..42 {
-                            let date = u64::try_from(cell - first)
-                                .ok()
-                                .and_then(|day| month.checked_add_days(Days::new(day)))
-                                .filter(|date| date.month() == month.month());
-                            if let Some(day) = date {
-                                let response = ui
-                                    .add_sized(
-                                        [29.0, 27.0],
-                                        egui::Button::selectable(
-                                            selected == Some(day),
-                                            day.day().to_string(),
-                                        ),
-                                    )
-                                    .on_hover_text(day.format("%A, %B %-d, %Y").to_string());
-                                if response.clicked() {
-                                    *field = day.format("%Y-%m-%d").to_string();
-                                    ui.close();
-                                }
-                            } else {
-                                ui.allocate_space(vec2(29.0, 27.0));
-                            }
-                            if cell % 7 == 6 {
-                                ui.end_row();
-                            }
-                        }
-                    });
-                if ui.button("Clear date").clicked() {
-                    field.clear();
-                    ui.close();
+        let popup = egui::Popup::menu(&calendar)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+        theme::show_menu(&calendar.ctx, popup, |ui| {
+            let Some(mut month) = ui.ctx().data(|data| data.get_temp::<NaiveDate>(month_id)) else {
+                return;
+            };
+            ui.set_min_width(230.0);
+            ui.horizontal(|ui| {
+                if icon_button(ui, "Previous month", Icon::Previous, Quiet).clicked() {
+                    month = month.checked_sub_months(Months::new(1)).unwrap_or(month);
+                }
+                ui.add_sized(
+                    [142.0, 34.0],
+                    egui::Label::new(month.format("%B %Y").to_string()),
+                );
+                if icon_button(ui, "Next month", Icon::Next, Quiet).clicked() {
+                    month = month.checked_add_months(Months::new(1)).unwrap_or(month);
                 }
             });
+            ui.ctx().data_mut(|data| data.insert_temp(month_id, month));
+            egui::Grid::new("calendar_days")
+                .num_columns(7)
+                .spacing(vec2(3.0, 3.0))
+                .show(ui, |ui| {
+                    for day in ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"] {
+                        ui.label(day);
+                    }
+                    ui.end_row();
+                    let first = i64::from(month.weekday().num_days_from_monday());
+                    for cell in 0..42 {
+                        let date = u64::try_from(cell - first)
+                            .ok()
+                            .and_then(|day| month.checked_add_days(Days::new(day)))
+                            .filter(|date| date.month() == month.month());
+                        if let Some(day) = date {
+                            let response = ui
+                                .add_sized(
+                                    [29.0, 27.0],
+                                    egui::Button::selectable(
+                                        selected == Some(day),
+                                        day.day().to_string(),
+                                    ),
+                                )
+                                .on_hover_text(day.format("%A, %B %-d, %Y").to_string());
+                            if response.clicked() {
+                                *field = day.format("%Y-%m-%d").to_string();
+                                ui.close();
+                            }
+                        } else {
+                            ui.allocate_space(vec2(29.0, 27.0));
+                        }
+                        if cell % 7 == 6 {
+                            ui.end_row();
+                        }
+                    }
+                });
+            if ui.button("Clear date").clicked() {
+                field.clear();
+                ui.close();
+            }
+        });
     });
 }
 
@@ -1415,14 +1416,6 @@ mod tests {
                     };
                     draw().drop_without_applying_deltas();
                     let output = draw();
-                    let fill = if !cfg!(target_os = "macos")
-                        && style.translucent()
-                        && !theme::solid_glass(&ctx)
-                    {
-                        base.gamma_multiply(1. - 0.24 * theme::glass_amount(&ctx))
-                    } else {
-                        base
-                    };
                     let surfaces = output
                         .shapes
                         .iter()
@@ -1434,8 +1427,8 @@ mod tests {
                         })
                         .collect::<Vec<_>>();
                     assert!(
-                        surfaces.iter().any(|(_, color)| *color == fill),
-                        "wrong {style:?} source page surface in {appearance:?}: {surfaces:?} expected {fill:?}"
+                        surfaces.iter().any(|(_, color)| *color == base),
+                        "wrong {style:?} source page surface in {appearance:?}: {surfaces:?} expected {base:?}"
                     );
                     output.drop_without_applying_deltas();
                 }
