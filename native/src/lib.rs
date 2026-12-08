@@ -18,6 +18,8 @@ mod video_mask;
 
 #[cfg(not(target_os = "macos"))]
 pub use backdrop::glass_backdrop;
+#[cfg(not(target_os = "macos"))]
+pub use glass::BackdropTone;
 pub use glass::Glass;
 pub use graphics::{CurrentGl, DesktopApp, GlProc, paint_callback, run_native};
 #[cfg(windows)]

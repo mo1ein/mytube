@@ -289,8 +289,13 @@ pub fn media_badge(painter: &egui::Painter, rect: Rect, icon: Icon) {
     };
     #[cfg(not(target_os = "macos"))]
     let fill = if !solid
-        && let Some(glass) = super::portable_glass::backdrop(painter, rect, radius as u8, false)
-    {
+        && let Some(glass) = super::portable_glass::backdrop(
+            painter,
+            rect,
+            radius as u8,
+            false,
+            mytube_native::BackdropTone::Video,
+        ) {
         painter.add(glass);
         fill.gamma_multiply(1. - 0.48 * glass_amount(ctx))
     } else {
@@ -1688,6 +1693,11 @@ fn control(
     if on_video {
         painter.circle_filled(paint_rect.center(), paint_rect.height() / 2.0, fill);
     } else {
+        #[cfg(not(target_os = "macos"))]
+        let glass = kind == ButtonKind::Secondary
+            && super::portable_glass::button(ui, paint_rect, 16, colors.well, hot, false);
+        #[cfg(target_os = "macos")]
+        let glass = false;
         let classic_action = interface_theme(ui.ctx()) == InterfaceTheme::Classic
             && matches!(kind, ButtonKind::Primary | ButtonKind::Secondary);
         let border = if response.has_focus() {
@@ -1698,7 +1708,7 @@ fn control(
             }
         } else if kind == ButtonKind::Danger {
             colors.muted
-        } else if is_quiet || kind == ButtonKind::Primary || classic_action {
+        } else if is_quiet || kind == ButtonKind::Primary || classic_action || glass {
             Color32::TRANSPARENT
         } else {
             colors.line
@@ -1712,7 +1722,7 @@ fn control(
             } else {
                 16
             },
-            fill,
+            if glass { Color32::TRANSPARENT } else { fill },
             Stroke::new(
                 if classic_action && response.has_focus() {
                     2.

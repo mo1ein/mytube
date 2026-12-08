@@ -5,7 +5,12 @@ use eframe::{
     glow::{self, HasContext},
 };
 
-use crate::{CurrentGl, Glass, VideoMask, glass::GlassProgram, paint_callback, video::Buffer};
+use crate::{
+    CurrentGl, Glass,
+    glass::{BackdropTone, GlassProgram},
+    paint_callback,
+    video::Buffer,
+};
 
 pub(crate) struct Backdrop {
     owner: Arc<glow::Context>,
@@ -44,7 +49,7 @@ impl Backdrop {
 }
 
 /// Frost the part of the window already painted beneath this surface.
-pub fn glass_backdrop(ctx: &egui::Context, glass: Glass) -> Option<Shape> {
+pub fn glass_backdrop(ctx: &egui::Context, glass: Glass, tone: BackdropTone) -> Option<Shape> {
     let backdrop = ctx.data(|data| data.get_temp::<Arc<Backdrop>>(egui::Id::new(Backdrop::ID)))?;
     Some(Shape::Callback(egui::PaintCallback {
         rect: glass.rect,
@@ -57,20 +62,26 @@ pub fn glass_backdrop(ctx: &egui::Context, glass: Glass) -> Option<Shape> {
                 program: GlassProgram::new(current).ok(),
                 buffer: None,
             });
-            resources.draw(current, info, glass);
+            resources.draw(current, info, glass, tone);
         })),
     }))
 }
 
 impl Resources {
-    fn draw(&mut self, current: &CurrentGl<'_>, info: PaintCallbackInfo, glass: Glass) {
+    fn draw(
+        &mut self,
+        current: &CurrentGl<'_>,
+        info: PaintCallbackInfo,
+        glass: Glass,
+        tone: BackdropTone,
+    ) {
         let Some(program) = &self.program else { return };
         let visible = info.viewport.intersect(info.clip_rect);
         if !visible.is_positive() {
             return;
         }
         // Include neighboring pixels for the blur and the refracted edges.
-        let padding = if glass.frosted { 28. } else { 16. };
+        let padding = if glass.frosted { 36. } else { 16. };
         let capture = PaintCallbackInfo {
             viewport: visible.expand(padding),
             ..info
@@ -126,20 +137,27 @@ impl Resources {
             );
             gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, current.destination);
             gl.enable(glow::SCISSOR_TEST);
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(buffer.texture));
+            let filter = if glass.frosted {
+                // Prefilter the capture so the wider blur does not repeat fine detail.
+                gl.generate_mipmap(glow::TEXTURE_2D);
+                glow::LINEAR_MIPMAP_LINEAR
+            } else {
+                glow::LINEAR
+            };
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, filter as i32);
         }
-        program.draw(
+        program.draw_backdrop(
             current,
             &info,
             Glass {
                 rect: info.viewport,
                 ..glass
             },
-            VideoMask {
-                frame: info.viewport,
-                radius: 0,
-            },
             buffer.texture,
             [x, y, width, height],
+            tone,
         );
     }
 }
