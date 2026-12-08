@@ -333,6 +333,11 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
       - name: Download verified installers
         run: gh run download "$GITHUB_RUN_ID" --pattern 'mytube-*' --dir installers
       - name: Publish release assets
@@ -354,7 +359,9 @@ jobs:
           done
 
           if ! release=$(gh release view "$RELEASE_TAG" --json assets,isDraft); then
-            gh release create "$RELEASE_TAG" "${assets[@]}" --verify-tag --title "MyTube $RELEASE_TAG" --generate-notes
+            notes="$RUNNER_TEMP/mytube-release-notes.md"
+            python3 packaging/release-notes.py "$RELEASE_TAG" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" > "$notes"
+            gh release create "$RELEASE_TAG" "${assets[@]}" --verify-tag --title "MyTube $RELEASE_TAG" --notes-file "$notes"
             exit 0
           fi
 
