@@ -281,10 +281,20 @@ pub fn media_badge(painter: &egui::Painter, rect: Rect, icon: Icon) {
     }
     let radius = rect.height() * 0.5;
     let ctx = painter.ctx();
-    let fill = if solid_glass(ctx) {
+    let solid = solid_glass(ctx);
+    let fill = if solid {
         Color32::from_gray(45)
     } else {
         Color32::from_rgba_unmultiplied(32, 34, 38, (245. - 110. * glass_amount(ctx)) as u8)
+    };
+    #[cfg(not(target_os = "macos"))]
+    let fill = if !solid
+        && let Some(glass) = super::portable_glass::backdrop(painter, rect, radius as u8, false)
+    {
+        painter.add(glass);
+        fill.gamma_multiply(1. - 0.48 * glass_amount(ctx))
+    } else {
+        fill
     };
     painter.rect(
         rect,
@@ -482,15 +492,7 @@ pub(super) fn menu_style(ctx: &egui::Context) -> egui::style::StyleModifier {
         let dark = visuals.dark_mode;
         let contrast = if dark { Color32::WHITE } else { Color32::BLACK };
         visuals.menu_corner_radius = 10.into();
-        visuals.window_fill = if material == DisplayMaterial::Glass && !cfg!(target_os = "macos") {
-            if dark {
-                Color32::from_rgba_unmultiplied(30, 30, 30, 246)
-            } else {
-                Color32::from_rgba_unmultiplied(252, 252, 252, 246)
-            }
-        } else {
-            colors.card
-        };
+        visuals.window_fill = colors.card;
         visuals.window_stroke = Stroke::new(
             1.0,
             if material == DisplayMaterial::HighContrast {
@@ -524,6 +526,32 @@ pub(super) fn menu_style(ctx: &egui::Context) -> egui::style::StyleModifier {
     })
 }
 
+pub(super) fn surface_frame<R>(ui: &mut Ui, frame: Frame, content: impl FnOnce(&mut Ui) -> R) -> R {
+    #[cfg(target_os = "macos")]
+    {
+        frame.show(ui, content).inner
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        super::portable_glass::frame(ui, frame, content)
+    }
+}
+
+pub(super) fn show_menu<R>(
+    ctx: &egui::Context,
+    popup: egui::Popup<'_>,
+    content: impl FnOnce(&mut Ui) -> R,
+) -> Option<egui::InnerResponse<R>> {
+    let popup = popup.style(menu_style(ctx));
+    #[cfg(not(target_os = "macos"))]
+    if menu_material(ctx) == super::control_bar::DisplayMaterial::Glass {
+        return popup
+            .frame(Frame::NONE)
+            .show(|ui| surface_frame(ui, Frame::popup(ui.style()), content));
+    }
+    popup.show(content)
+}
+
 pub(super) const FOLDER_GLASS_RADIUS: u8 = 14;
 
 pub(super) fn folder_popup<R>(
@@ -550,8 +578,6 @@ pub(super) fn folder_popup<R>(
             let colors = palette(ui);
             let fill = if native_glass {
                 glass_tint(ctx, colors.card)
-            } else if material == DisplayMaterial::Glass && !cfg!(target_os = "macos") {
-                colors.card.gamma_multiply(1. - 0.08 * glass_amount(ctx))
             } else {
                 colors.card
             };
@@ -572,16 +598,14 @@ pub(super) fn folder_popup<R>(
             } else if material != DisplayMaterial::HighContrast {
                 frame = frame.stroke(Stroke::new(1., colors.line));
             }
-            frame
-                .show(ui, |ui| {
-                    ui.set_width(228.);
-                    ui.horizontal(|ui| {
-                        ui.add_space(9.);
-                        ui.label(strong(title, 12., colors.muted));
-                    });
-                    content(ui)
-                })
-                .inner
+            surface_frame(ui, frame, |ui| {
+                ui.set_width(228.);
+                ui.horizontal(|ui| {
+                    ui.add_space(9.);
+                    ui.label(strong(title, 12., colors.muted));
+                });
+                content(ui)
+            })
         })
 }
 
@@ -612,15 +636,13 @@ pub(super) fn context_menu<R>(
                 ui.ctx().request_discard("size context menu");
             }
             ui.set_opacity(1.0);
-            Frame::popup(ui.style())
-                .show(ui, |ui| {
-                    ui.set_min_width(width - 14.0);
-                    let mut rows = MenuRows::default();
-                    let result = content(ui, &mut rows);
-                    rows.focus(ui);
-                    result
-                })
-                .inner
+            surface_frame(ui, Frame::popup(ui.style()), |ui| {
+                ui.set_min_width(width - 14.0);
+                let mut rows = MenuRows::default();
+                let result = content(ui, &mut rows);
+                rows.focus(ui);
+                result
+            })
         })
 }
 

@@ -2514,30 +2514,6 @@ impl Watch {
             .rect_filled(mask.frame, mask.radius, Color32::BLACK);
         let mut materials: Vec<_> = glass.into_iter().flatten().collect();
         let system = DisplayMaterial::system(ui.ctx());
-        #[cfg(not(target_os = "macos"))]
-        if !self.mini
-            && (self.prefs.interface_theme.translucent() && self.prefs.glass_sidebar)
-            && system == DisplayMaterial::Glass
-        {
-            let settings = self
-                .settings_panel
-                .sidebar_geometry()
-                .map(|(_, clip)| clip)
-                .filter(|clip| clip.is_positive());
-            for (rect, radius) in [
-                (settings, super::player_layout::settings_radius(ui.ctx())),
-                (self.sidebars.playlist, 0),
-            ] {
-                let Some(rect) = rect else { continue };
-                materials.push(Glass {
-                    rect,
-                    radius: f32::from(radius),
-                    frosted: true,
-                    symbol: None,
-                    opacity: 1.0,
-                });
-            }
-        }
         let native_osd = self.prefs.interface_theme.translucent()
             && self.prefs.glass_osd
             && system == DisplayMaterial::Glass
@@ -3006,23 +2982,21 @@ impl Watch {
         }
         if overflow {
             let more = glass_icon(&mut actions, "More controls", Icon::More, true, None);
-            egui::Popup::menu(&more)
-                .style(theme::menu_style(&more.ctx))
-                .show(|ui| {
-                    for &item in &items[inline..] {
-                        let (label, _, enabled, selected) = descriptor(item);
-                        if ui
-                            .add_enabled(
-                                enabled,
-                                egui::Button::new(label).selected(selected == Some(true)),
-                            )
-                            .clicked()
-                        {
-                            chosen = Some(item);
-                            ui.close();
-                        }
+            theme::show_menu(&more.ctx, egui::Popup::menu(&more), |ui| {
+                for &item in &items[inline..] {
+                    let (label, _, enabled, selected) = descriptor(item);
+                    if ui
+                        .add_enabled(
+                            enabled,
+                            egui::Button::new(label).selected(selected == Some(true)),
+                        )
+                        .clicked()
+                    {
+                        chosen = Some(item);
+                        ui.close();
                     }
-                });
+                }
+            });
         }
         match chosen {
             Some(ToolbarItem::Autoplay) => self.prefs.autoplay = !self.prefs.autoplay,
@@ -3885,10 +3859,10 @@ fn collection_button(
         return false;
     }
     let response = icon_button(ui, "Add to Collection", Icon::Collection, kind);
-    egui::Popup::menu(&response)
-        .style(theme::menu_style(&response.ctx))
-        .show(|ui| collection_choices(ui, video, service, collections))
-        .is_some_and(|popup| popup.inner)
+    theme::show_menu(&response.ctx, egui::Popup::menu(&response), |ui| {
+        collection_choices(ui, video, service, collections)
+    })
+    .is_some_and(|popup| popup.inner)
 }
 
 fn collection_choices(
@@ -4062,19 +4036,17 @@ fn share_video(button: &egui::Response, video: &Video, service: &Service) {
     {
         return;
     }
-    egui::Popup::menu(button)
-        .style(theme::menu_style(&button.ctx))
-        .show(|ui| {
-            if ui.button("Copy file path").clicked() {
-                ui.ctx()
-                    .copy_text(video.path.to_string_lossy().into_owned());
-                ui.close();
-            }
-            if ui.button("Open containing folder").clicked() {
-                service.send(Action::Reveal(video.path.clone()));
-                ui.close();
-            }
-        });
+    theme::show_menu(&button.ctx, egui::Popup::menu(button), |ui| {
+        if ui.button("Copy file path").clicked() {
+            ui.ctx()
+                .copy_text(video.path.to_string_lossy().into_owned());
+            ui.close();
+        }
+        if ui.button("Open containing folder").clicked() {
+            service.send(Action::Reveal(video.path.clone()));
+            ui.close();
+        }
+    });
 }
 
 struct PrecisePanel {

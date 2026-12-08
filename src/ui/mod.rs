@@ -12,6 +12,8 @@ mod player_keys;
 mod player_layout;
 mod player_settings;
 mod player_window;
+#[cfg(not(target_os = "macos"))]
+mod portable_glass;
 mod power;
 mod precise_seek;
 mod preview;
@@ -3089,7 +3091,10 @@ impl MyTube {
                 background
             }
         };
+        #[cfg(target_os = "macos")]
         ui.painter().rect_filled(ui.max_rect(), 0, background);
+        #[cfg(not(target_os = "macos"))]
+        portable_glass::background(ui, background);
         #[cfg(target_os = "macos")]
         if !self.watch.fullscreen()
             && let Some(root) = self.watch.menu_host.view()
@@ -3465,18 +3470,15 @@ fn choose_filter<'a, T: Copy + Eq>(
         );
     }
     let mut selected = None;
-    egui::Popup::menu(response)
-        .style(theme::menu_style(&response.ctx))
-        .width(width)
-        .gap(4.)
-        .show(|ui| {
-            for (value, label) in options {
-                if ui.selectable_label(current == value, label).clicked() {
-                    selected = Some(value);
-                    ui.close();
-                }
+    let popup = egui::Popup::menu(response).width(width).gap(4.);
+    theme::show_menu(&response.ctx, popup, |ui| {
+        for (value, label) in options {
+            if ui.selectable_label(current == value, label).clicked() {
+                selected = Some(value);
+                ui.close();
             }
-        });
+        }
+    });
     selected
 }
 

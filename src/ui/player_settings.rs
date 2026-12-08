@@ -258,7 +258,17 @@ impl PlayerSettings {
                 });
             return;
         }
-        egui::CentralPanel::default().show(ui, |ui| {
+        let panel = egui::CentralPanel::default();
+        #[cfg(not(target_os = "macos"))]
+        let panel = if prefs.glass_sidebar
+            && super::theme::menu_material(ui.ctx()) == super::control_bar::DisplayMaterial::Glass
+        {
+            super::portable_glass::background(ui, super::theme::palette(ui).back);
+            panel.frame(egui::Frame::central_panel(ui.style()).fill(egui::Color32::TRANSPARENT))
+        } else {
+            panel
+        };
+        panel.show(ui, |ui| {
             ui.horizontal(|ui| {
                 let heading = ui.add(egui::Label::new("Settings").sense(egui::Sense::drag()));
                 if heading.drag_started() {
