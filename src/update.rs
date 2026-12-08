@@ -40,7 +40,63 @@ pub struct Release {
     size: u64,
 }
 
-fn select_release(json: &[u8], installed: &Version) -> Result<Option<Release>> {
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy)]
+enum LinuxPackage {
+    Deb,
+    Arch,
+    Rpm,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl LinuxPackage {
+    fn filename(self, version: &Version) -> String {
+        match self {
+            Self::Deb => format!("mytube_{version}_amd64.deb"),
+            Self::Arch => format!("mytube-{version}-1-x86_64.pkg.tar.zst"),
+            Self::Rpm => format!("mytube-{version}-1.x86_64.rpm"),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn detect() -> Option<Self> {
+        [Self::Deb, Self::Arch, Self::Rpm]
+            .into_iter()
+            .find(|package| Path::new(package.install_args()[0]).is_file())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn install_args(self) -> &'static [&'static str] {
+        match self {
+            Self::Deb => &["/usr/bin/apt-get", "install", "-y"],
+            Self::Arch => &["/usr/bin/pacman", "-U", "--noconfirm"],
+            Self::Rpm => &["/usr/bin/dnf", "install", "-y"],
+        }
+    }
+}
+
+fn release_filename(version: &Version) -> Option<String> {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        return Some(format!("mytube-{version}-macos-arm64.dmg"));
+    }
+    if cfg!(all(windows, target_arch = "x86_64")) {
+        return Some(format!("mytube-{version}-windows-x64.zip"));
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        LinuxPackage::detect().map(|package| package.filename(version))
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    {
+        None
+    }
+}
+
+fn select_release(
+    json: &[u8],
+    installed: &Version,
+    filename: impl FnOnce(&Version) -> Option<String>,
+) -> Result<Option<Release>> {
     let release: GithubRelease = serde_json::from_slice(json)?;
     let version = Version::parse(
         release
@@ -55,13 +111,7 @@ fn select_release(json: &[u8], installed: &Version) -> Result<Option<Release>> {
     {
         return Ok(None);
     }
-    let name = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        format!("mytube-{version}-macos-arm64.dmg")
-    } else if cfg!(all(windows, target_arch = "x86_64")) {
-        format!("mytube-{version}-windows-x64.zip")
-    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        format!("mytube_{version}_amd64.deb")
-    } else {
+    let Some(name) = filename(&version) else {
         return Ok(None);
     };
     let asset = release
@@ -128,7 +178,11 @@ fn run(command: &mut Command) -> Result<Vec<u8>> {
 
 pub fn check() -> Result<Option<Release>> {
     let response = run(curl().args(["--max-time", "25", "--max-filesize", "2097152", LATEST]))?;
-    select_release(&response, &Version::parse(env!("CARGO_PKG_VERSION"))?)
+    select_release(
+        &response,
+        &Version::parse(env!("CARGO_PKG_VERSION"))?,
+        release_filename,
+    )
 }
 
 // Only replace the installed application. A source build can still show release notes.
@@ -142,7 +196,10 @@ pub fn installation() -> Option<PathBuf> {
         }
     }
     #[cfg(target_os = "linux")]
-    if exe == Path::new("/usr/bin/mytube") {
+    if exe == Path::new("/usr/bin/mytube")
+        && Path::new("/usr/bin/pkexec").is_file()
+        && LinuxPackage::detect().is_some()
+    {
         return Some(exe);
     }
     #[cfg(windows)]
@@ -207,8 +264,13 @@ pub fn install(release: &Release, destination: &Path) -> Result<()> {
     }
     #[cfg(target_os = "linux")]
     {
+        let package = LinuxPackage::detect().context("Could not find APT, pacman, or DNF")?;
+        ensure!(
+            release.name == package.filename(&release.version),
+            "The update does not match the system package manager"
+        );
         run(Command::new("/usr/bin/pkexec")
-            .args(["/usr/bin/apt-get", "install", "-y"])
+            .args(package.install_args())
             .arg(asset))?;
         let _ = RESTART.set(destination.to_owned());
     }
@@ -270,7 +332,13 @@ mod tests {
 
     #[test]
     fn accepts_only_a_newer_stable_release_with_a_complete_platform_asset() {
-        let assets: Vec<_> = ["mytube-1.10.0-macos-arm64.dmg", "mytube_1.10.0_amd64.deb", "mytube-1.10.0-windows-x64.zip"]
+        let assets: Vec<_> = [
+            "mytube-1.10.0-macos-arm64.dmg",
+            "mytube-1.10.0-windows-x64.zip",
+            "mytube_1.10.0_amd64.deb",
+            "mytube-1.10.0-1-x86_64.pkg.tar.zst",
+            "mytube-1.10.0-1.x86_64.rpm",
+        ]
             .into_iter().map(|name| json!({"name":name,"size":3,"state":"uploaded","digest":format!("sha256:{:x}", Sha256::digest(b"abc"))})).collect();
         let mut metadata =
             json!({"tag_name":"v1.10.0","prerelease":false,"draft":false,"assets":assets});
@@ -278,10 +346,25 @@ mod tests {
             select_release(
                 &serde_json::to_vec(m).unwrap(),
                 &Version::parse(version).unwrap(),
+                |version| Some(LinuxPackage::Deb.filename(version)),
             )
         };
         let release = select(&metadata, "1.9.0").unwrap().unwrap();
         assert_eq!(release.version, Version::new(1, 10, 0));
+        for (package, expected) in [
+            (LinuxPackage::Deb, "mytube_1.10.0_amd64.deb"),
+            (LinuxPackage::Arch, "mytube-1.10.0-1-x86_64.pkg.tar.zst"),
+            (LinuxPackage::Rpm, "mytube-1.10.0-1.x86_64.rpm"),
+        ] {
+            let selected = select_release(
+                &serde_json::to_vec(&metadata).unwrap(),
+                &Version::new(1, 9, 0),
+                |version| Some(package.filename(version)),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(selected.name, expected);
+        }
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), b"abc").unwrap();
         verify(file.path(), &release).unwrap();

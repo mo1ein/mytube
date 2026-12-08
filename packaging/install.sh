@@ -57,6 +57,19 @@ download() {
     curl --fail --location --show-error "$@" --retry 2 "$url" -o "$work/$asset"
 }
 
+install_linux_package() {
+    # APT uses an unprivileged account to read local packages.
+    if [ "$1" = apt-get ]; then
+        chmod 755 "$work"
+        chmod 644 "$work/$asset"
+    fi
+    if [ "$(id -u)" -eq 0 ]; then
+        "$@" "$work/$asset"
+    else
+        sudo "$@" "$work/$asset"
+    fi
+}
+
 latest_version() {
     releases=https://github.com/mo1ein/mytube/releases
     latest=$(curl --disable --fail --silent --show-error --head --location \
@@ -174,12 +187,21 @@ install_mytube() {
             asset="mytube-$version-macos-arm64.dmg"
             ;;
         Linux)
-            if ! command -v apt-get >/dev/null || ! command -v dpkg >/dev/null ||
-               [ "$(dpkg --print-architecture)" != amd64 ]; then
-                echo "The Linux release requires x86-64 Debian or Ubuntu with APT." >&2
+            if [ "$(uname -m)" != x86_64 ]; then
+                echo "MyTube's Linux release requires x86-64." >&2
                 exit 1
             fi
-            asset="mytube_${version}_amd64.deb"
+            if command -v apt-get >/dev/null && command -v dpkg >/dev/null &&
+               [ "$(dpkg --print-architecture)" = amd64 ]; then
+                asset="mytube_${version}_amd64.deb"
+            elif command -v pacman >/dev/null; then
+                asset="mytube-$version-1-x86_64.pkg.tar.zst"
+            elif command -v dnf >/dev/null; then
+                asset="mytube-$version-1.x86_64.rpm"
+            else
+                echo "MyTube requires APT, pacman, or DNF on Linux." >&2
+                exit 1
+            fi
             ;;
         MINGW*|MSYS*|CYGWIN*)
             printf '%s\n' "$windows_stub" > "$work/install-mytube.cmd"
@@ -188,7 +210,7 @@ install_mytube() {
             powershell.exe -NoLogo -NoProfile -Command '& $env:MYTUBE_CMD; exit $LASTEXITCODE'
             exit
             ;;
-        *) echo "MyTube supports macOS, Windows x64, and x86-64 Debian/Ubuntu." >&2; exit 1 ;;
+        *) echo "MyTube supports Apple silicon macOS, Windows x64, and Linux x86-64." >&2; exit 1 ;;
     esac
 
     release=${MYTUBE_RELEASE:-"https://github.com/mo1ein/mytube/releases/download/v$version"}
@@ -212,13 +234,9 @@ install_mytube() {
             mountpoint="$work/volume"
             macos_install "$mountpoint/MyTube.app"
             ;;
-        *.deb)
-            if [ "$(id -u)" -eq 0 ]; then
-                apt-get install "$work/$asset"
-            else
-                sudo apt-get install "$work/$asset"
-            fi
-            ;;
+        *.deb) install_linux_package apt-get install ;;
+        *.pkg.tar.zst) install_linux_package pacman -U ;;
+        *.rpm) install_linux_package dnf install ;;
     esac
 }
 
