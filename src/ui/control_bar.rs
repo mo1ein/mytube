@@ -363,15 +363,17 @@ pub(super) fn mini_timeline(
     video: Rect,
     layout: ControlBarLayout,
     position: ProgressBarPosition,
+    liquid: bool,
 ) -> Rect {
+    let height = if liquid { 34. } else { 28. };
     let (y, inset) = if mini_timeline_at_top(layout, position) {
         (video.top() + 26.0, 52.0)
     } else {
-        (video.bottom() - 22.0, 8.0)
+        (video.bottom() - 8.0 - height / 2., 8.0)
     };
     Rect::from_center_size(
         pos2(video.center().x, y),
-        vec2((video.width() - 2.0 * inset).max(1.0), 28.0),
+        vec2((video.width() - 2.0 * inset).max(1.0), height),
     )
 }
 
@@ -709,7 +711,7 @@ mod tests {
         let video = Rect::from_min_size(pos2(40.0, 50.0), vec2(340.0, 191.0));
         for layout in ControlBarLayout::ALL {
             for position in ProgressBarPosition::ALL {
-                let strip = mini_timeline(video, layout, position);
+                let strip = mini_timeline(video, layout, position, false);
                 let top = position == ProgressBarPosition::Top
                     || (layout == ControlBarLayout::Top
                         && position == ProgressBarPosition::FollowLayout);

@@ -1109,6 +1109,8 @@ pub enum Icon {
     Next,
     Rewind,
     FastForward,
+    BackTen,
+    ForwardTen,
     More,
     Camera,
     Music,
@@ -1393,6 +1395,36 @@ impl Icon {
                 painter.circle_filled(point(-6., 6.), size * 0.13, color);
                 painter.circle_filled(point(4., 4.), size * 0.13, color);
             }
+            Self::BackTen | Self::ForwardTen => {
+                let direction = if matches!(self, Self::ForwardTen) {
+                    1.
+                } else {
+                    -1.
+                };
+                let arc = (0..=32)
+                    .map(|i| {
+                        let a = (-62. + 330. * i as f32 / 32.).to_radians();
+                        point(direction * 9. * a.cos(), 1. + 9. * a.sin())
+                    })
+                    .collect();
+                painter.add(Shape::line(arc, stroke));
+                painter.add(Shape::convex_polygon(
+                    vec![
+                        point(-2. * direction, -12.),
+                        point(3.5 * direction, -8.),
+                        point(-2. * direction, -4.),
+                    ],
+                    color,
+                    Stroke::NONE,
+                ));
+                painter.text(
+                    point(0., 1.),
+                    Align2::CENTER_CENTER,
+                    "10",
+                    timestamp_font(size * 0.43),
+                    color,
+                );
+            }
             Self::Rewind | Self::FastForward => {
                 let direction = if matches!(self, Self::FastForward) {
                     1.0
@@ -1470,19 +1502,15 @@ impl Icon {
                 ));
             }
             Self::ExpandMini => {
-                line(-9., -9., -2., -9.);
-                line(-9., -9., -9., -2.);
-                line(-9., -9., 5., 5.);
-                painter.add(Shape::line(
-                    vec![
-                        point(1., -9.),
-                        point(9., -9.),
-                        point(9., 9.),
-                        point(-9., 9.),
-                        point(-9., 1.),
-                    ],
-                    stroke,
-                ));
+                outline(-10., -8., 6., 5., 2);
+                line(-6.5, -4.5, -2., 0.);
+                line(-6.5, -4.5, -6.5, -1.);
+                line(-6.5, -4.5, -3., -4.5);
+                painter.rect_filled(
+                    Rect::from_min_max(point(-2., -1.), point(11., 9.)),
+                    2,
+                    color,
+                );
             }
             Self::Mini => {
                 outline(-10.0, -7.5, 10.0, 7.5, 2);
