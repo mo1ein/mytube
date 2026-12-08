@@ -1,4 +1,7 @@
-use std::time::{Duration, Instant};
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 use eframe::egui::{
     self, Align, Align2, Color32, Context, Id, Layout, Pos2, Rect, Sense, Slider, Stroke, Ui,
@@ -10,7 +13,9 @@ use crate::{
         Appearance, Collection, CollectionTarget, ControlBarLayout, ProgressBarPosition,
         StreamLink, Video,
     },
-    player::{Chapter, Control, GlProc, Glass, Playback, Session, TrackKind, VideoMask},
+    player::{
+        Chapter, Control, GlProc, Glass, Playback, PlayerTool, Session, TrackKind, VideoMask,
+    },
     service::{
         Action, Service, Settings, TimelineKey, TimelineOrigin, TimelinePrefetch, TimelineRequest,
     },
@@ -274,6 +279,7 @@ pub struct Watch {
     loader: Option<GlProc>,
     session: Option<Session>,
     video: Option<Video>,
+    dropped_subtitles: Vec<PathBuf>,
     #[cfg(target_os = "macos")]
     youtube_player: Option<mytube_native::macos::YouTubePlayer>,
     error: Option<String>,
@@ -334,6 +340,7 @@ impl Watch {
             loader,
             session: None,
             video: None,
+            dropped_subtitles: Vec::new(),
             #[cfg(target_os = "macos")]
             youtube_player: None,
             error: None,
@@ -771,7 +778,44 @@ impl Watch {
         self.request.take()
     }
 
+    pub(super) fn read_dropped_subtitles(&mut self, raw: &mut egui::RawInput) {
+        // Match mpv's subtitle extensions and leave unrelated drops in the input.
+        const EXTENSIONS: &[&str] = &[
+            "ass", "idx", "lrc", "mks", "pgs", "rt", "sbv", "scc", "smi", "srt", "srv3", "ssa",
+            "sub", "sup", "utf", "utf-8", "utf8", "vtt", "ytt",
+        ];
+        raw.dropped_files.retain(|file| {
+            let path = file.path();
+            let subtitle = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| {
+                    EXTENSIONS
+                        .iter()
+                        .any(|supported| ext.eq_ignore_ascii_case(supported))
+                });
+            if subtitle && path.is_absolute() {
+                self.dropped_subtitles.push(path.to_path_buf());
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    fn take_dropped_subtitles(&mut self, state: &Playback) -> Vec<PathBuf> {
+        if self.error.is_some() || state.error.is_some() {
+            self.dropped_subtitles.clear();
+        }
+        if state.ready && !state.precise_seeking {
+            std::mem::take(&mut self.dropped_subtitles)
+        } else {
+            Vec::new()
+        }
+    }
+
     pub fn open(&mut self, video: Video, mut start: Option<f64>, service: &Service) {
+        self.dropped_subtitles.clear();
         #[cfg(target_os = "macos")]
         {
             self.youtube_player = None;
@@ -850,6 +894,7 @@ impl Watch {
     }
 
     pub fn close(&mut self, service: &Service) {
+        self.dropped_subtitles.clear();
         self.leave_pip();
         self.save_checkpoint(service, true);
         #[cfg(target_os = "macos")]
@@ -1094,6 +1139,12 @@ impl Watch {
             .as_ref()
             .map(Session::state)
             .unwrap_or_default();
+        let subtitles = self.take_dropped_subtitles(&state);
+        if let Some(session) = &self.session {
+            for path in subtitles {
+                session.tool(PlayerTool::ExternalTrack(TrackKind::Subtitle, path));
+            }
+        }
         state.position = self.keyboard_position(&state, ui.ctx());
         self.update_playback_flash(&state);
         self.update_navigation(ui, &queue, &mut state, shortcuts);
@@ -4809,6 +4860,75 @@ fn playlist_uses_the_page_background_and_eight_point_thumbnail_gaps() {
             output.drop_without_applying_deltas();
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn dropping_subtitles_in_the_stream_player_claims_only_subtitle_files() {
+    use std::sync::Arc;
+
+    #[derive(Debug)]
+    struct DroppedFile(PathBuf);
+
+    impl egui::DroppedFile for DroppedFile {
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+
+        fn bytes(&self) -> Result<Vec<u8>, String> {
+            panic!("the player should pass the file path to mpv")
+        }
+    }
+
+    let ctx = Context::default();
+    let service = Service::start_with(ctx.clone(), || anyhow::bail!("isolated stream drop"));
+    let mut app = super::MyTube::new(&ctx, None, false, service);
+    app.watch.video = Some(Video::from_stream(
+        StreamLink::parse("https://example.org/live.m3u8").unwrap(),
+    ));
+    let dir = tempfile::tempdir().unwrap();
+    let subtitles = dir.path().join("English captions.SRT");
+    let video = dir.path().join("video.mp4");
+    std::fs::write(&subtitles, "1\n00:00:00,000 --> 00:00:02,000\nSubtitle\n").unwrap();
+    let mut input = egui::RawInput {
+        dropped_files: vec![
+            Arc::new(DroppedFile(subtitles.clone())),
+            Arc::new(DroppedFile(video.clone())),
+        ],
+        ..Default::default()
+    };
+    app.raw_input_hook(&ctx, &mut input);
+    assert_eq!(input.dropped_files.len(), 1);
+    assert_eq!(input.dropped_files[0].path(), video);
+    assert!(
+        app.watch
+            .take_dropped_subtitles(&Playback::default())
+            .is_empty()
+    );
+    let mut ready = Playback::default();
+    ready.ready = true;
+    assert_eq!(
+        app.watch.take_dropped_subtitles(&ready).as_slice(),
+        std::slice::from_ref(&subtitles)
+    );
+    assert!(app.watch.take_dropped_subtitles(&ready).is_empty());
+
+    input
+        .dropped_files
+        .push(Arc::new(DroppedFile(subtitles.clone())));
+    app.raw_input_hook(&ctx, &mut input);
+    app.watch.open(
+        Video::from_stream(StreamLink::parse("https://example.org/other.m3u8").unwrap()),
+        None,
+        &app.service,
+    );
+    assert!(app.watch.dropped_subtitles.is_empty());
+
+    input.dropped_files.push(Arc::new(DroppedFile(subtitles)));
+    app.watch.minimize();
+    app.raw_input_hook(&ctx, &mut input);
+    assert_eq!(input.dropped_files.len(), 2);
+    assert!(app.watch.dropped_subtitles.is_empty());
 }
 
 #[cfg(test)]

@@ -3035,6 +3035,13 @@ impl MyTube {
 
 impl MyTube {
     fn raw_input_hook(&mut self, ctx: &Context, raw: &mut egui::RawInput) {
+        if raw.viewport_id == egui::ViewportId::ROOT
+            && self.dialog.is_none()
+            && self.watch.active()
+            && !self.watch.mini()
+        {
+            self.watch.read_dropped_subtitles(raw);
+        }
         self.read_catalog_pan(ctx, raw);
     }
 
