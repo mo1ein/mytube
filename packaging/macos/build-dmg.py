@@ -106,8 +106,9 @@ def build(app, dmg):
         image = Path(work) / "MyTube.dmg"
         # Master the filesystem without the temporary writable mount that
         # caused "Resource busy" failures with create -srcfolder in CI.
-        filesystem = Path(work) / "filesystem.dmg"
-        run("hdiutil", "makehybrid", "-hfs", "-hfs-volume-name", "MyTube",
+        # UDF keeps executable permissions without adding FinderInfo to signed files.
+        filesystem = Path(work) / "filesystem.iso"
+        run("hdiutil", "makehybrid", "-udf", "-udf-volume-name", "MyTube",
             "-o", filesystem, stage)
         run("hdiutil", "convert", filesystem, "-format", "ULMO", "-o", image)
         image.replace(dmg)
