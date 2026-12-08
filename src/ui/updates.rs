@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::theme::{self, ButtonKind, button};
+use super::{catalog_button, theme, theme::Icon, watch::Watch};
 use crate::update::{self, Release};
 use eframe::egui::{self, Context, Ui};
 
@@ -96,7 +96,7 @@ impl Updates {
         }
     }
 
-    pub fn banner(&mut self, ui: &mut Ui) {
+    pub fn banner(&mut self, ui: &mut Ui, watch: &Watch) {
         let Some(release) = &self.release else { return };
         if self.dismissed.as_ref() == Some(&release.version) {
             return;
@@ -105,6 +105,8 @@ impl Updates {
         let mut install = false;
         egui::Panel::top("release_notification")
             .resizable(false)
+            .show_separator_line(false)
+            .frame(theme::sidebar_frame(24, 8))
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     if self.installing {
@@ -118,17 +120,20 @@ impl Updates {
                         format!("MyTube {version} is available")
                     };
                     ui.label(theme::strong(title, 14., theme::palette(ui).text));
+                    let mut action = |label: &str, width, primary, icon| {
+                        catalog_button(watch, ui, label, label, width, primary, Some(icon))
+                    };
                     if self.destination.is_some() {
-                        install = button(ui, "Update", None, ButtonKind::Primary)
+                        install = action("Update", 92., true, Icon::Refresh)
                             .on_hover_text("Install the update and restart MyTube")
                             .clicked();
                     }
-                    if button(ui, "View releases", None, ButtonKind::Secondary).clicked()
+                    if action("View releases", 124., false, Icon::External).clicked()
                         && let Err(error) = webbrowser::open(update::RELEASES)
                     {
                         self.error = Some(error.to_string());
                     }
-                    if button(ui, "Later", None, ButtonKind::Quiet).clicked() {
+                    if action("Later", 76., false, Icon::Clock).clicked() {
                         self.dismissed = Some(version);
                         self.error = None;
                     }

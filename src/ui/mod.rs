@@ -2899,7 +2899,7 @@ impl MyTube {
             reduce_motion,
         );
         if !self.watch.fullscreen() {
-            self.updates.banner(ui);
+            self.updates.banner(ui, &self.watch);
             if !self.watch.active() || self.watch.mini() {
                 if self.location == Location::Streams && self.settings.streams.is_empty() {
                     self.choose(Location::All);
