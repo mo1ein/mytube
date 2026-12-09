@@ -133,6 +133,8 @@ pub(super) fn control_loop(
         restarted: false,
         precise: None,
     };
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    let mut display_sleep = mytube_native::DisplaySleep::default();
     loop {
         select! {
             recv(commands) -> command => match command {
@@ -142,6 +144,19 @@ pub(super) fn control_loop(
             recv(events) -> _ => worker.drain_events(&mut reader),
         }
         worker.flush_precise_seek();
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+        {
+            let playing_video = {
+                let playback = state.lock().unwrap();
+                playback.ready
+                    && playback.frame_ready
+                    && playback.video_track.is_some()
+                    && !playback.paused
+                    && !playback.ended
+                    && playback.error.is_none()
+            };
+            display_sleep.set_inhibited(playing_video);
+        }
     }
 }
 

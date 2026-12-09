@@ -11,7 +11,7 @@ mod graphics;
 #[cfg(target_os = "macos")]
 pub mod macos;
 pub mod mpv;
-#[cfg(windows)]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 mod power;
 mod video;
 mod video_mask;
@@ -22,6 +22,8 @@ pub use backdrop::glass_backdrop;
 pub use glass::BackdropTone;
 pub use glass::Glass;
 pub use graphics::{CurrentGl, DesktopApp, GlProc, paint_callback, run_native};
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+pub use power::DisplaySleep;
 #[cfg(windows)]
 pub use power::battery_percent;
 pub use video::{VideoFrame, VideoRenderer};
