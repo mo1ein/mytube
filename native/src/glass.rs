@@ -30,6 +30,15 @@ struct Material {
     corners: [f32; 4],
     opacity: f32,
     effect: f32,
+    tone: f32,
+}
+
+#[cfg(not(target_os = "macos"))]
+#[derive(Clone, Copy)]
+pub enum BackdropTone {
+    Video,
+    Light,
+    Dark,
 }
 
 const VERTEX: &str = r#"
@@ -43,7 +52,7 @@ const FRAGMENT: &str = r#"
 uniform sampler2D u_frame;
 uniform vec4 u_video;
 uniform vec4 u_bounds;
-uniform vec3 u_material;
+uniform vec4 u_material;
 uniform vec4 u_corners;
 out vec4 color;
 
@@ -77,13 +86,16 @@ void main() {
 
     // Rotate the sampling grid to soften strong horizontal and vertical edges.
     mat2 rotation = mat2(0.92, 0.39, -0.39, 0.92);
+    float blur_lod = u_material.w != 0.0 && u_material.z > 0.0
+        ? max(0.0, 2.8 + log2(scale))
+        : 0.0;
     vec3 blur = vec3(0.0);
     for (int y = 0; y < 4; y++) {
         for (int x = 0; x < 4; x++) {
             vec2 offset = rotation * (vec2(float(x), float(y)) - 1.5);
             float weight_x = x == 0 || x == 3 ? 1.0 : 2.0;
             float weight_y = y == 0 || y == 3 ? 1.0 : 2.0;
-            blur += texture(u_frame, uv + step_uv * offset).rgb * weight_x * weight_y;
+            blur += textureLod(u_frame, uv + step_uv * offset, blur_lod).rgb * weight_x * weight_y;
         }
     }
     vec3 detail = texture(u_frame, uv).rgb;
@@ -94,18 +106,32 @@ void main() {
     }
     vec3 transmitted = mix(blur / 36.0, detail, mix(0.55, 0.78, bevel) * (1.0 - u_material.z));
 
-    // Preserve color and soften only the brightest backgrounds behind the white controls.
-    float brightness = dot(transmitted, vec3(0.2126, 0.7152, 0.0722));
-    float dimming = smoothstep(0.48, 0.95, brightness);
-    vec3 glass = mix(transmitted, vec3(1.0), 0.035 * (1.0 - dimming));
-    glass *= mix(1.0, 0.63, dimming);
-
     float direction = dot(normal, vec2(-0.38, 0.925));
     float light = pow(max(direction, 0.0), 2.0);
     float dark = pow(max(-direction, 0.0), 2.0);
-    float reflection = 0.07 + light * 0.64 + dark * 0.21;
     float rim = exp(min(distance, 0.0) / 1.05);
-    glass = mix(glass, vec3(1.0), reflection * rim);
+    vec3 glass;
+    if (u_material.w == 0.0) {
+        // Keep white controls legible over bright video.
+        float brightness = dot(transmitted, vec3(0.2126, 0.7152, 0.0722));
+        float dimming = smoothstep(0.48, 0.95, brightness);
+        glass = mix(transmitted, vec3(1.0), 0.035 * (1.0 - dimming));
+        glass *= mix(1.0, 0.63, dimming);
+        glass = mix(glass, vec3(1.0), (0.07 + light * 0.64 + dark * 0.21) * rim);
+    } else {
+        // Tint the transmitted backdrop to keep the interface text legible.
+        bool dark_ui = u_material.w < 0.0;
+        vec3 tint = dark_ui ? vec3(0.13, 0.135, 0.145) : vec3(0.93, 0.935, 0.94);
+        vec3 clear = dark_ui
+            ? mix(transmitted, vec3(0.17, 0.175, 0.185), 0.55)
+            : transmitted * 0.88;
+        vec3 frost = mix(transmitted, tint, 0.65);
+        glass = mix(clear, frost, u_material.z);
+        glass *= 1.0 - rim * dark * 0.28;
+        float reflection = rim * (0.03 + light * (dark_ui ? 0.22 : 0.52));
+        reflection += bevel * bevel * light * (dark_ui ? 0.05 : 0.085);
+        glass = mix(glass, vec3(1.0), reflection);
+    }
     float alpha = coverage * u_material.y;
     color = vec4(glass * alpha, alpha);
 }
@@ -187,9 +213,39 @@ impl GlassProgram {
                     .map(|r| f32::from(r).max(glass.radius)),
                 opacity: glass.opacity,
                 effect: if glass.frosted { 1. } else { 0. },
+                tone: 0.,
             },
             texture,
             video,
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn draw_backdrop(
+        &self,
+        current: &CurrentGl<'_>,
+        info: &PaintCallbackInfo,
+        glass: Glass,
+        texture: glow::Texture,
+        capture: [i32; 4],
+        tone: BackdropTone,
+    ) {
+        self.draw_region(
+            current,
+            info,
+            glass.rect,
+            Material {
+                corners: [glass.radius; 4],
+                opacity: glass.opacity,
+                effect: if glass.frosted { 1. } else { 0. },
+                tone: match tone {
+                    BackdropTone::Video => 0.,
+                    BackdropTone::Light => 1.,
+                    BackdropTone::Dark => -1.,
+                },
+            },
+            texture,
+            capture,
         );
     }
 
@@ -209,6 +265,7 @@ impl GlassProgram {
                 corners: [f32::from(mask.radius); 4],
                 opacity: 1.,
                 effect: -1.,
+                tone: 0.,
             },
             texture,
             video,
@@ -269,11 +326,12 @@ impl GlassProgram {
             );
             let [nw, ne, sw, se] = material.corners.map(|r| r * scale);
             gl.uniform_4_f32(self.corners.as_ref(), nw, ne, sw, se);
-            gl.uniform_3_f32(
+            gl.uniform_4_f32(
                 self.material.as_ref(),
                 scale,
                 material.opacity,
                 material.effect,
+                material.tone,
             );
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
         }

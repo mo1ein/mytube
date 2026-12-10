@@ -289,8 +289,13 @@ pub fn media_badge(painter: &egui::Painter, rect: Rect, icon: Icon) {
     };
     #[cfg(not(target_os = "macos"))]
     let fill = if !solid
-        && let Some(glass) = super::portable_glass::backdrop(painter, rect, radius as u8, false)
-    {
+        && let Some(glass) = super::portable_glass::backdrop(
+            painter,
+            rect,
+            radius as u8,
+            false,
+            mytube_native::BackdropTone::Video,
+        ) {
         painter.add(glass);
         fill.gamma_multiply(1. - 0.48 * glass_amount(ctx))
     } else {
@@ -1104,6 +1109,8 @@ pub enum Icon {
     Next,
     Rewind,
     FastForward,
+    BackTen,
+    ForwardTen,
     More,
     Camera,
     Music,
@@ -1388,6 +1395,36 @@ impl Icon {
                 painter.circle_filled(point(-6., 6.), size * 0.13, color);
                 painter.circle_filled(point(4., 4.), size * 0.13, color);
             }
+            Self::BackTen | Self::ForwardTen => {
+                let direction = if matches!(self, Self::ForwardTen) {
+                    1.
+                } else {
+                    -1.
+                };
+                let arc = (0..=32)
+                    .map(|i| {
+                        let a = (-62. + 330. * i as f32 / 32.).to_radians();
+                        point(direction * 9. * a.cos(), 1. + 9. * a.sin())
+                    })
+                    .collect();
+                painter.add(Shape::line(arc, stroke));
+                painter.add(Shape::convex_polygon(
+                    vec![
+                        point(-2. * direction, -12.),
+                        point(3.5 * direction, -8.),
+                        point(-2. * direction, -4.),
+                    ],
+                    color,
+                    Stroke::NONE,
+                ));
+                painter.text(
+                    point(0., 1.),
+                    Align2::CENTER_CENTER,
+                    "10",
+                    timestamp_font(size * 0.43),
+                    color,
+                );
+            }
             Self::Rewind | Self::FastForward => {
                 let direction = if matches!(self, Self::FastForward) {
                     1.0
@@ -1465,19 +1502,15 @@ impl Icon {
                 ));
             }
             Self::ExpandMini => {
-                line(-9., -9., -2., -9.);
-                line(-9., -9., -9., -2.);
-                line(-9., -9., 5., 5.);
-                painter.add(Shape::line(
-                    vec![
-                        point(1., -9.),
-                        point(9., -9.),
-                        point(9., 9.),
-                        point(-9., 9.),
-                        point(-9., 1.),
-                    ],
-                    stroke,
-                ));
+                outline(-10., -8., 6., 5., 2);
+                line(-6.5, -4.5, -2., 0.);
+                line(-6.5, -4.5, -6.5, -1.);
+                line(-6.5, -4.5, -3., -4.5);
+                painter.rect_filled(
+                    Rect::from_min_max(point(-2., -1.), point(11., 9.)),
+                    2,
+                    color,
+                );
             }
             Self::Mini => {
                 outline(-10.0, -7.5, 10.0, 7.5, 2);
@@ -1688,6 +1721,11 @@ fn control(
     if on_video {
         painter.circle_filled(paint_rect.center(), paint_rect.height() / 2.0, fill);
     } else {
+        #[cfg(not(target_os = "macos"))]
+        let glass = kind == ButtonKind::Secondary
+            && super::portable_glass::button(ui, paint_rect, 16, colors.well, hot, false);
+        #[cfg(target_os = "macos")]
+        let glass = false;
         let classic_action = interface_theme(ui.ctx()) == InterfaceTheme::Classic
             && matches!(kind, ButtonKind::Primary | ButtonKind::Secondary);
         let border = if response.has_focus() {
@@ -1698,7 +1736,7 @@ fn control(
             }
         } else if kind == ButtonKind::Danger {
             colors.muted
-        } else if is_quiet || kind == ButtonKind::Primary || classic_action {
+        } else if is_quiet || kind == ButtonKind::Primary || classic_action || glass {
             Color32::TRANSPARENT
         } else {
             colors.line
@@ -1712,7 +1750,7 @@ fn control(
             } else {
                 16
             },
-            fill,
+            if glass { Color32::TRANSPARENT } else { fill },
             Stroke::new(
                 if classic_action && response.has_focus() {
                     2.

@@ -46,8 +46,14 @@ impl ControllerGlass {
         self.surfaces = std::mem::take(surfaces);
         self.surfaces.retain(|g| ui.clip_rect().intersects(g.rect));
     }
-    pub fn finish(&mut self, ui: &Ui, root: Option<&NSView>, mask: VideoMask) {
-        self.finish_layer(ui.ctx(), ui.layer_id(), ui.clip_rect(), root, Some(mask));
+    pub fn finish(&mut self, ui: &Ui, root: Option<&NSView>, mask: VideoMask, mini: bool) {
+        self.finish_layer(
+            ui.ctx(),
+            ui.layer_id(),
+            ui.clip_rect(),
+            root,
+            Some((mask, mini)),
+        );
     }
 
     pub fn dialog_view(&self) -> Option<&NSView> {
@@ -116,7 +122,7 @@ impl ControllerGlass {
         layer: egui::LayerId,
         clip: Rect,
         root: Option<&NSView>,
-        mask: Option<VideoMask>,
+        video: Option<(VideoMask, bool)>,
     ) {
         let Some(root) = root else {
             self.hide();
@@ -168,7 +174,13 @@ impl ControllerGlass {
                 layer,
                 root,
                 rect,
-                (surface, mask.map(|m| m.corners(rect)).unwrap_or_default()),
+                (
+                    surface,
+                    video
+                        .map(|(mask, _)| mask.corners(rect))
+                        .unwrap_or_default(),
+                    video.is_some_and(|(_, mini)| mini) && !surface.frosted,
+                ),
                 entries,
             );
         }
@@ -185,10 +197,10 @@ impl Overlay {
         layer: egui::LayerId,
         root: &NSView,
         rect: Rect,
-        material: (Glass, egui::CornerRadius),
+        material: (Glass, egui::CornerRadius, bool),
         entries: Vec<ClippedShape>,
     ) {
-        let (surface, corners) = material;
+        let (surface, corners, clear) = material;
         let mtm = root.mtm();
         let host = self
             .view
@@ -208,6 +220,7 @@ impl Overlay {
             unit,
             f64::from(surface.opacity),
             surface.symbol,
+            clear,
         );
         let scale = ctx.pixels_per_point();
         let pixels = [

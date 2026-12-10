@@ -79,7 +79,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libegl1-mesa-dev libgl1-mesa-dev libxkbcommon-dev libx11-dev libwayland-dev ffmpeg
+          sudo apt-get install -y libegl-dev libgl-dev libxkbcommon-dev libx11-dev libwayland-dev ffmpeg
       - name: Check formatting
         if: runner.os == 'Linux'
         run: cargo fmt --all --check
@@ -95,15 +95,20 @@ jobs:
         env:
           CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
         run: cargo build --release --locked --target x86_64-pc-windows-msvc
-      - name: Build Debian installer
+      - name: Build Linux installers
         if: runner.os == 'Linux'
         run: |
-          packaging/linux/build.sh
+          if [[ -f packaging/linux/mytube.spec ]]; then
+            sudo apt-get install -y libarchive-tools rpm zstd
+            packaging/linux/build.sh target/release/mytube target/install/linux all
+          else
+            packaging/linux/build.sh
+          fi
           test "$(dpkg-deb -f target/install/linux/*.deb Version)" = "$PACKAGE_VERSION"
       - name: Install Ubuntu package through curl and launch it
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get install -y --no-install-recommends xvfb xauth
+          sudo apt-get install -y --no-install-recommends xvfb xauth libgl1-mesa-dri
           site="$RUNNER_TEMP/mytube-install-test"
           tag="v$PACKAGE_VERSION"
           mkdir -p "$site/$tag/packaging" "$site/releases/download/$tag"
@@ -116,6 +121,7 @@ jobs:
           export MYTUBE_RELEASE="$base/releases/download/$tag"
           curl -fsSL --retry 5 --retry-connrefused "$base/$tag/packaging/install.sh" -o "$RUNNER_TEMP/install-mytube.sh"
           sh "$RUNNER_TEMP/install-mytube.sh" <<< 'Y'
+          test "$(dpkg-query -W -f='${Version}' mytube)" = "$PACKAGE_VERSION"
           for tool in ffmpeg ffprobe curl xdg-open zenity; do command -v "$tool"; done
           cargo test --locked native_tools_apply_to_decoded_video -- --ignored
           if [[ -f tests/stream-playback.py ]]; then
@@ -123,12 +129,38 @@ jobs:
             /usr/lib/mytube/qjs -e '1'
             python3 tests/stream-playback.py
           fi
-          test -x /usr/bin/mytube
-          mkdir -p "$RUNNER_TEMP/mytube-empty"
-          export MYTUBE_DATA_DIR="$RUNNER_TEMP/mytube-smoke"
-          export MYTUBE_SCAN_ROOTS="$RUNNER_TEMP/mytube-empty"
-          timeout 12 xvfb-run -a mytube || test "$?" = 124
-          test -s "$MYTUBE_DATA_DIR/library.sqlite3"
+          if [[ -f packaging/linux/smoke.sh ]]; then
+            sh packaging/linux/smoke.sh
+          else
+            mkdir -p "$RUNNER_TEMP/mytube-empty"
+            export MYTUBE_DATA_DIR="$RUNNER_TEMP/mytube-smoke"
+            export MYTUBE_SCAN_ROOTS="$RUNNER_TEMP/mytube-empty"
+            timeout 12 xvfb-run -a mytube || test "$?" = 124
+            test -s "$MYTUBE_DATA_DIR/library.sqlite3"
+          fi
+      - name: Install on Arch Linux with pacman
+        if: runner.os == 'Linux'
+        run: |
+          [[ -f packaging/linux/mytube.spec ]] || exit 0
+          docker run --rm -v "$PWD:/project:ro" -e PACKAGE_VERSION -e MYTUBE_RELEASE=file:///project/target/install/linux archlinux:base bash -ec '
+            pacman-key --init
+            pacman -Syu --noconfirm --needed curl mesa xorg-server-xvfb xorg-xauth
+            yes "" | sh /project/packaging/install.sh
+            test "$(pacman -Q mytube)" = "mytube $PACKAGE_VERSION-1"
+            sh /project/packaging/linux/smoke.sh
+          '
+      - name: Install on Fedora with DNF
+        if: runner.os == 'Linux'
+        run: |
+          [[ -f packaging/linux/mytube.spec ]] || exit 0
+          docker run --rm -v "$PWD:/project:ro" -e PACKAGE_VERSION -e MYTUBE_RELEASE=file:///project/target/install/linux fedora:44 bash -ec '
+            # Skip the optional Cisco codec repository during this smoke test.
+            sed -i "/^enabled=/s/1/0/" /etc/yum.repos.d/fedora-cisco-openh264.repo
+            dnf -y install /usr/bin/curl mesa-dri-drivers xorg-x11-server-Xvfb
+            yes y | sh /project/packaging/install.sh
+            test "$(rpm -q --qf "%{VERSION}-%{RELEASE}" mytube)" = "$PACKAGE_VERSION-1"
+            sh /project/packaging/linux/smoke.sh
+          '
       - name: Build Windows installer archive
         if: runner.os == 'Windows'
         shell: pwsh
@@ -203,6 +235,8 @@ jobs:
           name: ${{ env.PACKAGE_NAME }}
           path: |
             target/install/linux/*.deb
+            target/install/linux/*.pkg.tar.zst
+            target/install/linux/*.rpm
             target/install/*.zip
           if-no-files-found: error
 
@@ -362,6 +396,9 @@ jobs:
         run: |
           version=${RELEASE_TAG#v}
           names=("mytube-$version-macos-arm64.dmg" "mytube_${version}_amd64.deb" "mytube-$version-windows-x64.zip")
+          if git cat-file -e "refs/tags/$RELEASE_TAG:packaging/linux/mytube.spec" 2>/dev/null; then
+            names+=("mytube-$version-1-x86_64.pkg.tar.zst" "mytube-$version-1.x86_64.rpm")
+          fi
           if [[ -f "installers/mytube-$version-macos-arm64/mytube-$version-macos-arm64.zip" ]]; then
             names+=("mytube-$version-macos-arm64.zip")
           fi

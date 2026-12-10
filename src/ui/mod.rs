@@ -3035,6 +3035,13 @@ impl MyTube {
 
 impl MyTube {
     fn raw_input_hook(&mut self, ctx: &Context, raw: &mut egui::RawInput) {
+        if raw.viewport_id == egui::ViewportId::ROOT
+            && self.dialog.is_none()
+            && self.watch.active()
+            && !self.watch.mini()
+        {
+            self.watch.read_dropped_subtitles(raw);
+        }
         self.read_catalog_pan(ctx, raw);
     }
 
@@ -3325,27 +3332,36 @@ fn catalog_button(
         return response;
     }
     let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response));
+    let hot = open || response.hovered();
     let fill = if active {
         colors.accent
-    } else if open || response.hovered() {
+    } else if hot {
         colors.hover
     } else {
         colors.well
     };
-    let ink = if active {
+    #[cfg(not(target_os = "macos"))]
+    let glass = portable_glass::button(ui, rect, 15, colors.well, hot, active);
+    #[cfg(target_os = "macos")]
+    let glass = false;
+    let ink = if active && glass {
+        Color32::WHITE
+    } else if active {
         colors.on_primary
     } else {
         colors.text
     };
-    ui.painter().rect_filled(
-        rect,
-        15,
-        if active {
-            fill
-        } else {
-            theme::control_fill(ui, fill)
-        },
-    );
+    if !glass {
+        ui.painter().rect_filled(
+            rect,
+            15,
+            if active {
+                fill
+            } else {
+                theme::control_fill(ui, fill)
+            },
+        );
+    }
     if response.has_focus() {
         ui.painter().rect_stroke(
             rect.expand(2.),

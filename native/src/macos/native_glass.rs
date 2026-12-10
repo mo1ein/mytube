@@ -54,7 +54,8 @@ pub struct GlassView {
     material: Retained<NSGlassEffectView>,
     foreground: Retained<NSView>,
     symbol: RefCell<Option<Retained<NSImageView>>>,
-    glyph: Cell<Option<&'static str>>,
+    clear: Cell<bool>,
+    glyph: Cell<Option<(&'static str, f64)>>,
 }
 
 impl GlassView {
@@ -76,6 +77,7 @@ impl GlassView {
             material,
             foreground,
             symbol: RefCell::new(None),
+            clear: Cell::new(false),
             glyph: Cell::new(None),
         }
     }
@@ -91,6 +93,7 @@ impl GlassView {
         scale: f64,
         opacity: f64,
         glyph: Option<&'static str>,
+        clear: bool,
     ) {
         let edges = [
             (corners.sw, CACornerMask::LayerMinXMinYCorner),
@@ -119,15 +122,27 @@ impl GlassView {
             }
         }
         let mut symbol = self.symbol.borrow_mut();
-        if self.glyph.replace(glyph) != glyph {
-            self.material.setStyle(if glyph.is_some() {
+        let sized_glyph = glyph.map(|name| {
+            let size = match name {
+                "xmark" => radius * 0.85,
+                "pip.exit" => radius * 1.05,
+                _ if name.ends_with(".10") => (radius * 1.05).min(23.),
+                _ => (radius * 0.95).min(28.),
+            };
+            (name, size)
+        });
+        let clear = clear || glyph.is_some();
+        if self.clear.replace(clear) != clear {
+            self.material.setStyle(if clear {
                 NSGlassEffectViewStyle::Clear
             } else {
                 NSGlassEffectViewStyle::Regular
             });
-            let tint = glyph.map(|_| NSColor::blackColor().colorWithAlphaComponent(0.22));
+            let tint = clear.then(|| NSColor::blackColor().colorWithAlphaComponent(0.22));
             self.material.setTintColor(tint.as_deref());
-            if let Some(glyph) = glyph {
+        }
+        if self.glyph.replace(sized_glyph) != sized_glyph {
+            if let Some((glyph, size)) = sized_glyph {
                 let mtm = self.host.mtm();
                 let image = symbol.get_or_insert_with(|| {
                     let view =
@@ -138,7 +153,6 @@ impl GlassView {
                     self.host.addSubview(&view);
                     view
                 });
-                let size = if glyph.ends_with(".10") { 23.0 } else { 28.0 };
                 image.setImage(weighted_symbol(glyph, size).as_deref());
                 image.setFrame(self.host.bounds());
             }

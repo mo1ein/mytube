@@ -37,6 +37,16 @@ You can also download the installer for your platform from the [latest GitHub re
 
 Installed copies check GitHub for new stable releases. Choose **Update** in the notification to install the new version in place and restart MyTube, or **View releases** to read the release notes.
 
+### Linux
+
+On x86-64, the installer above selects your package manager. For a manual install, download the matching package from the [latest release](https://github.com/mo1ein/mytube/releases/latest) and run the command from your download directory.
+
+| Distribution | Package | Command |
+| --- | --- | --- |
+| Debian 13 or Ubuntu 24.04 and newer | `.deb` | `sudo apt install ./mytube_*_amd64.deb` |
+| Arch Linux | `.pkg.tar.zst` | `sudo pacman -U ./mytube-*-x86_64.pkg.tar.zst` |
+| Fedora 44 | `.rpm` | `sudo dnf install ./mytube-*.x86_64.rpm` |
+
 ### First launch
 
 > On first launch, MyTube looks for videos on mounted local drives. To choose exactly what appears, open **Manage sources** and add a folder or turn off automatic scanning. The catalog, previews, and playback stay local. You can opt to search OpenSubtitles from the player.

@@ -1,3 +1,34 @@
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(windows)]
+mod windows;
+
+#[cfg(target_os = "linux")]
+use linux::Assertion;
+#[cfg(target_os = "macos")]
+use macos::Assertion;
+#[cfg(windows)]
+use windows::Assertion;
+
+#[derive(Default)]
+pub struct DisplaySleep {
+    inhibited: bool,
+    assertion: Option<Assertion>,
+}
+
+impl DisplaySleep {
+    pub fn set_inhibited(&mut self, inhibit: bool) {
+        if self.inhibited == inhibit {
+            return;
+        }
+        self.inhibited = inhibit;
+        self.assertion = if inhibit { Assertion::new() } else { None };
+    }
+}
+
+#[cfg(windows)]
 pub fn battery_percent() -> Option<u8> {
     use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 

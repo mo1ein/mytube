@@ -1,4 +1,7 @@
-use std::time::{Duration, Instant};
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 use eframe::egui::{
     self, Align, Align2, Color32, Context, Id, Layout, Pos2, Rect, Sense, Slider, Stroke, Ui,
@@ -10,7 +13,9 @@ use crate::{
         Appearance, Collection, CollectionTarget, ControlBarLayout, ProgressBarPosition,
         StreamLink, Video,
     },
-    player::{Chapter, Control, GlProc, Glass, Playback, Session, TrackKind, VideoMask},
+    player::{
+        Chapter, Control, GlProc, Glass, Playback, PlayerTool, Session, TrackKind, VideoMask,
+    },
     service::{
         Action, Service, Settings, TimelineKey, TimelineOrigin, TimelinePrefetch, TimelineRequest,
     },
@@ -274,6 +279,7 @@ pub struct Watch {
     loader: Option<GlProc>,
     session: Option<Session>,
     video: Option<Video>,
+    dropped_subtitles: Vec<PathBuf>,
     #[cfg(target_os = "macos")]
     youtube_player: Option<mytube_native::macos::YouTubePlayer>,
     error: Option<String>,
@@ -334,6 +340,7 @@ impl Watch {
             loader,
             session: None,
             video: None,
+            dropped_subtitles: Vec::new(),
             #[cfg(target_os = "macos")]
             youtube_player: None,
             error: None,
@@ -771,7 +778,44 @@ impl Watch {
         self.request.take()
     }
 
+    pub(super) fn read_dropped_subtitles(&mut self, raw: &mut egui::RawInput) {
+        // Match mpv's subtitle extensions and leave unrelated drops in the input.
+        const EXTENSIONS: &[&str] = &[
+            "ass", "idx", "lrc", "mks", "pgs", "rt", "sbv", "scc", "smi", "srt", "srv3", "ssa",
+            "sub", "sup", "utf", "utf-8", "utf8", "vtt", "ytt",
+        ];
+        raw.dropped_files.retain(|file| {
+            let path = file.path();
+            let subtitle = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| {
+                    EXTENSIONS
+                        .iter()
+                        .any(|supported| ext.eq_ignore_ascii_case(supported))
+                });
+            if subtitle && path.is_absolute() {
+                self.dropped_subtitles.push(path.to_path_buf());
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    fn take_dropped_subtitles(&mut self, state: &Playback) -> Vec<PathBuf> {
+        if self.error.is_some() || state.error.is_some() {
+            self.dropped_subtitles.clear();
+        }
+        if state.ready && !state.precise_seeking {
+            std::mem::take(&mut self.dropped_subtitles)
+        } else {
+            Vec::new()
+        }
+    }
+
     pub fn open(&mut self, video: Video, mut start: Option<f64>, service: &Service) {
+        self.dropped_subtitles.clear();
         #[cfg(target_os = "macos")]
         {
             self.youtube_player = None;
@@ -850,6 +894,7 @@ impl Watch {
     }
 
     pub fn close(&mut self, service: &Service) {
+        self.dropped_subtitles.clear();
         self.leave_pip();
         self.save_checkpoint(service, true);
         #[cfg(target_os = "macos")]
@@ -1094,6 +1139,12 @@ impl Watch {
             .as_ref()
             .map(Session::state)
             .unwrap_or_default();
+        let subtitles = self.take_dropped_subtitles(&state);
+        if let Some(session) = &self.session {
+            for path in subtitles {
+                session.tool(PlayerTool::ExternalTrack(TrackKind::Subtitle, path));
+            }
+        }
         state.position = self.keyboard_position(&state, ui.ctx());
         self.update_playback_flash(&state);
         self.update_navigation(ui, &queue, &mut state, shortcuts);
@@ -1530,6 +1581,7 @@ impl Watch {
                                 .view()
                                 .filter(|_| !overlay.ctx().embed_viewports()),
                             mask,
+                            false,
                         );
                         action
                     })
@@ -1749,7 +1801,7 @@ impl Watch {
         }
         #[cfg(target_os = "macos")]
         self.controller_glass
-            .finish(ui, self.menu_host.view(), mask);
+            .finish(ui, self.menu_host.view(), mask, false);
         self.control_preferences_menu(&surface, service);
     }
 
@@ -1937,10 +1989,25 @@ impl Watch {
         if self.prefs.wheel_volume || self.prefs.wheel_seek {
             self.wheel_input(ui, rect, state, true);
         }
-        let strip = control_bar::mini_timeline(rect, layout, position);
+        let liquid = self.prefs.interface_theme.translucent();
+        let strip = control_bar::mini_timeline(rect, layout, position, liquid);
         let top = control_bar::mini_timeline_at_top(layout, position);
         let material = DisplayMaterial::current(ui.ctx());
-        let actions = mini_actions(rect);
+        let glass_controls = liquid && material == DisplayMaterial::Glass;
+        let mut actions = mini_actions(rect);
+        if liquid {
+            actions.swap(0, 1); // Restore at the right and close at the left.
+        }
+        let [back, play, forward] = mini_transport(rect, strip);
+        let end = self
+            .video
+            .as_ref()
+            .map_or(0., |video| playback_end(video, state));
+        let can_skip = liquid && can_toggle && end > 0.;
+        let over_transport = liquid
+            && can_toggle
+            && (ui.rect_contains_pointer(play)
+                || (can_skip && [back, forward].iter().any(|&r| ui.rect_contains_pointer(r))));
         let over_controls = ui.rect_contains_pointer(strip)
             || actions
                 .iter()
@@ -1957,20 +2024,29 @@ impl Watch {
         let hold = self.seeking.drag.is_some()
             || focused
             || (inside
-                && (!self.prefs.auto_hide || over_controls || ui.input(|i| i.pointer.any_down())));
+                && (!self.prefs.auto_hide
+                    || over_controls
+                    || over_transport
+                    || ui.input(|i| i.pointer.any_down())));
         let opacity =
             self.mini_visibility
                 .opacity(ui.ctx(), inside, hold, self.prefs.hide_delay_ms);
         let show_controls = opacity > 0.;
         let over_picture = inside && !over_controls;
         let show_indicator =
-            can_toggle && show_controls && over_picture && self.seeking.drag.is_none();
+            can_toggle && show_controls && (liquid || over_picture) && self.seeking.drag.is_none();
         let glass_indicator = show_indicator
             && self.prefs.interface_theme.translucent()
             && self.prefs.glass_osd
-            && DisplayMaterial::system(ui.ctx()) == DisplayMaterial::Glass;
+            && material == DisplayMaterial::Glass;
         let media_glass = self.prefs.interface_theme.glass_ui();
-        let diameter = if media_glass { 64. } else { 54. };
+        let diameter = if liquid {
+            play.height()
+        } else if media_glass {
+            64.
+        } else {
+            54.
+        };
         let center = rect.center();
         let paused = state.paused || state.ended;
         let indicator = Rect::from_center_size(center, egui::Vec2::splat(diameter));
@@ -1981,6 +2057,10 @@ impl Watch {
             opacity,
             symbol: Some(glyph),
         };
+        #[cfg(target_os = "macos")]
+        let pip = (ui.ctx().viewport_id() == Self::pip_id())
+            .then(|| self.menu_host.window_content(&self.pip_title()))
+            .flatten();
         let mask = self.video_mask(rect);
         self.paint_surface(
             ui,
@@ -1988,16 +2068,41 @@ impl Watch {
             mask,
             state,
             [
-                show_controls
-                    .then(|| control_bar::timeline_glass(layout, material, strip, opacity))
-                    .flatten(),
+                if glass_controls && show_controls {
+                    Some(Glass {
+                        rect: strip,
+                        radius: strip.height() / 2.,
+                        frosted: false,
+                        symbol: None,
+                        opacity,
+                    })
+                } else {
+                    show_controls
+                        .then(|| control_bar::timeline_glass(layout, material, strip, opacity))
+                        .flatten()
+                },
+                (glass_controls && show_controls)
+                    .then(|| material_button(actions[0].shrink(2.), "pip.exit")),
+                (glass_controls && show_controls)
+                    .then(|| material_button(actions[1].shrink(2.), "xmark")),
+                (glass_controls && can_skip && show_indicator)
+                    .then(|| material_button(back, "gobackward.10")),
+                (glass_controls && can_skip && show_indicator)
+                    .then(|| material_button(forward, "goforward.10")),
                 glass_indicator.then(|| {
                     material_button(indicator, if paused { "play.fill" } else { "pause.fill" })
                 }),
             ],
             (top && show_controls).then_some(strip),
         );
-        let native_symbols = glass_indicator && self.native_media_symbols(ui);
+        let native_symbols = glass_controls
+            && self.native_media_symbols(ui)
+            && self.session.is_some()
+            && self.error.is_none()
+            && state.error.is_none();
+        #[cfg(target_os = "macos")]
+        let native_symbols =
+            native_symbols && (ui.ctx().viewport_id() != Self::pip_id() || pip.is_some());
         let mut overlay = ui.new_child(
             egui::UiBuilder::new()
                 .id_salt("mini_controls")
@@ -2029,7 +2134,7 @@ impl Watch {
                 ui.painter()
                     .circle(rect.center(), diameter / 2., fill, outline);
                 let icon = Icon::playback(ui, paused, self.reduce_motion());
-                if !native_symbols {
+                if !(glass_indicator && native_symbols) {
                     icon.paint(ui.painter(), rect.center(), diameter * 0.63, Color32::WHITE);
                 }
             }
@@ -2041,6 +2146,18 @@ impl Watch {
                 100
             },
         );
+        let mut skip = None;
+        if can_skip && show_indicator {
+            let tips = control_bar::TooltipPlacement::new(play, None, rect);
+            for (bounds, label, icon, seconds) in [
+                (back, "Back 10 seconds", Icon::BackTen, -10.),
+                (forward, "Forward 10 seconds", Icon::ForwardTen, 10.),
+            ] {
+                if mini_glass_action(ui, bounds, label, icon, tips, native_symbols) {
+                    skip = Some(seconds);
+                }
+            }
+        }
         let [open, close] = if show_controls {
             ui.interact(
                 strip,
@@ -2059,9 +2176,16 @@ impl Watch {
             self.timeline_strip(&mut overlay, state, strip, top, rect);
             let [open, close] = actions;
             let tips = control_bar::TooltipPlacement::new(open, Some(strip), rect);
+            let action = |bounds: Rect, label, icon| {
+                if liquid {
+                    mini_glass_action(ui, bounds.shrink(2.), label, icon, tips, native_symbols)
+                } else {
+                    mini_corner_action(ui, bounds, label, icon, tips)
+                }
+            };
             [
-                mini_corner_action(ui, open, "Open in player", Icon::ExpandMini, tips),
-                mini_corner_action(ui, close, "Close mini player", Icon::Close, tips),
+                action(open, "Open in player", Icon::ExpandMini),
+                action(close, "Close mini player", Icon::Close),
             ]
         } else {
             [false, false]
@@ -2071,6 +2195,10 @@ impl Watch {
             self.cancel_preview(service);
         } else if open {
             self.restore();
+        } else if let Some(seconds) = skip
+            && let Some(session) = &self.session
+        {
+            self.seeking.seek(session, state.position + seconds, end);
         } else if can_toggle
             && surface.clicked()
             && !theme::control_click(&surface)
@@ -2082,15 +2210,12 @@ impl Watch {
         }
         #[cfg(target_os = "macos")]
         {
-            let pip = (ui.ctx().viewport_id() == Self::pip_id())
-                .then(|| self.menu_host.window_content(&self.pip_title()))
-                .flatten();
             let host = if ui.ctx().viewport_id() == Self::pip_id() {
                 pip.as_deref()
             } else {
                 self.menu_host.view()
             };
-            self.controller_glass.finish(ui, host, mask);
+            self.controller_glass.finish(ui, host, mask, glass_controls);
         }
         self.control_preferences_menu(&surface, service);
     }
@@ -2725,7 +2850,18 @@ impl Watch {
         player: Rect,
     ) {
         *ui.visuals_mut() = ui.ctx().style_of(egui::Theme::Dark).visuals.clone();
-        control_bar::paint_timeline(ui, self.layout(), strip);
+        if self.mini
+            && self.prefs.interface_theme.translucent()
+            && DisplayMaterial::current(ui.ctx()) == DisplayMaterial::Glass
+        {
+            ui.painter().rect_filled(
+                strip,
+                (strip.height() / 2.) as u8,
+                theme::glass_tint(ui.ctx(), Color32::from_gray(29)),
+            );
+        } else {
+            control_bar::paint_timeline(ui, self.layout(), strip);
+        }
         self.seek_track(
             ui,
             state,
@@ -2750,7 +2886,12 @@ impl Watch {
         };
         let session = self.session.as_ref();
         let end = playback_end(video, state);
-        let seek_rect = slider_bounds(track, end, self.mini);
+        let glass_mini = self.mini && self.prefs.interface_theme.translucent();
+        let seek_rect = if !self.mini || glass_mini {
+            slider_bounds(track, end)
+        } else {
+            track
+        };
         let show_time = seek_rect.width() < track.width();
         let classic =
             self.layout() == ControlBarLayout::Classic || !self.prefs.interface_theme.glass_ui();
@@ -2776,11 +2917,16 @@ impl Watch {
                 Align2::LEFT_CENTER,
                 &clock(seek.position),
             );
-            let rect = track.with_min_x(seek_rect.right());
-            let toggle = ui.interact(rect, ui.id().with("time_display"), Sense::click());
-            toggle_time_display(ui, toggle, &mut self.prefs.remaining_time);
-            let time = end_time_label(end, seek.position, &self.prefs, state.speed);
-            control_bar::time(ui, track.right_center(), Align2::RIGHT_CENTER, &time);
+            if glass_mini {
+                let remaining = remaining_time_label(end, seek.position, &self.prefs, state.speed);
+                control_bar::time(ui, track.right_center(), Align2::RIGHT_CENTER, &remaining);
+            } else {
+                let rect = track.with_min_x(seek_rect.right());
+                let toggle = ui.interact(rect, ui.id().with("time_display"), Sense::click());
+                toggle_time_display(ui, toggle, &mut self.prefs.remaining_time);
+                let time = end_time_label(end, seek.position, &self.prefs, state.speed);
+                control_bar::time(ui, track.right_center(), Align2::RIGHT_CENTER, &time);
+            }
         }
         let hovered = seek.hovered.map(|(mut point, time)| {
             point.y = if below {
@@ -3416,6 +3562,56 @@ fn mini_actions(video: Rect) -> [Rect; 2] {
     let left = video.left() + 8.;
     let right = video.right() - 8.0 - SIZE;
     [left, right].map(|x| Rect::from_min_size(pos2(x, y), vec2(SIZE, SIZE)))
+}
+
+// Keep the center row clear of the timeline even at the minimum PiP window size.
+fn mini_transport(video: Rect, strip: Rect) -> [Rect; 3] {
+    let center = video.center();
+    let clearance = (strip.center().y - center.y).abs() - strip.height() / 2. - 4.;
+    let diameter = (2. * clearance).min(video.width() / 4.).clamp(1., 64.);
+    let circle = |offset, scale| {
+        Rect::from_center_size(
+            center + vec2(offset * diameter, 0.),
+            egui::Vec2::splat(scale * diameter),
+        )
+    };
+    [circle(-1.18, 0.75), circle(0., 1.), circle(1.18, 0.75)]
+}
+
+fn mini_glass_action(
+    ui: &Ui,
+    rect: Rect,
+    label: &str,
+    icon: Icon,
+    tips: control_bar::TooltipPlacement,
+    native_symbol: bool,
+) -> bool {
+    let response = ui.interact(rect, ui.make_persistent_id(label), Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    let radius = rect.height() / 2.;
+    // On macOS AppKit draws the symbol and refracts the video under the control.
+    // The video shader provides the lens elsewhere, with egui supplying the glyph.
+    let material = DisplayMaterial::current(ui.ctx());
+    let (fill, edge) = material.surface(ui.ctx());
+    let edge = if response.has_focus() {
+        Stroke::new(1.5, Color32::WHITE)
+    } else if response.hovered() {
+        Stroke::new(1., Color32::from_white_alpha(120))
+    } else {
+        edge
+    };
+    ui.painter().circle(rect.center(), radius, fill, edge);
+    if !native_symbol {
+        icon.paint(
+            ui.painter(),
+            rect.center(),
+            rect.height() * 0.6,
+            Color32::WHITE,
+        );
+    }
+    tips.show(response, label)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
 }
 
 fn mini_corner_action(
@@ -4235,7 +4431,14 @@ impl PrecisePanel {
             clock(gesture.original),
             precise_clock(gesture.position())
         ));
-        rail.paint(&ui, state, gesture.position(), hovered, true, rail_active);
+        rail.paint(
+            &ui,
+            state,
+            gesture.position(),
+            hovered,
+            Some(rail_active),
+            false,
+        );
 
         let painter = ui.painter().with_clip_rect(self.strip);
         for (frame, at, slot) in slots {
@@ -4443,13 +4646,20 @@ fn timeline(
     if hovered.is_some() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    rail.paint(ui, state, position, hovered, enabled, hot);
+    rail.paint(
+        ui,
+        state,
+        position,
+        hovered,
+        enabled.then_some(hot),
+        precise_track.is_none(),
+    );
     Timeline { position, hovered }
 }
 
-fn slider_bounds(track: Rect, end: f64, mini: bool) -> Rect {
+fn slider_bounds(track: Rect, end: f64) -> Rect {
     let time_width = 15.0 + clock(end).len() as f32 * 7.0;
-    if !mini && track.width() >= time_width * 2.0 + 64.0 {
+    if track.width() >= time_width * 2.0 + 64.0 {
         track.shrink2(vec2(time_width, 0.0))
     } else {
         track
@@ -4483,8 +4693,8 @@ impl Rail {
         state: &Playback,
         position: f64,
         hovered: Option<(Pos2, f64)>,
-        enabled: bool,
-        hot: bool,
+        handle_hot: Option<bool>,
+        mini: bool,
     ) {
         let (left, right) = self.ends();
         let y = self.rect.center().y;
@@ -4494,12 +4704,22 @@ impl Rail {
             .data(|data| data.get_temp::<Option<InterfaceTheme>>(Id::new("progress_bar_style")))
             .flatten()
             .unwrap_or_else(|| theme::interface_theme(ctx));
-        let weight = if style.glass_ui() { 4.0 } else { 3.0 };
+        let capsule = mini && style.translucent() && theme::interface_theme(ctx).translucent();
+        let weight = if capsule {
+            8.
+        } else if style.glass_ui() {
+            4.
+        } else {
+            3.
+        };
+        let radius = (weight / 2.) as u8;
         let played = control_bar::ACCENT;
         let track = Rect::from_min_max(pos2(left, y - weight * 0.5), pos2(right, y + weight * 0.5));
         let high_contrast = DisplayMaterial::current(ui.ctx()) == DisplayMaterial::HighContrast;
         let rail = if high_contrast {
             Color32::from_gray(136)
+        } else if capsule {
+            Color32::from_white_alpha(85)
         } else {
             match style {
                 InterfaceTheme::LiquidGlass
@@ -4529,21 +4749,23 @@ impl Rail {
             if stop > start {
                 let clip = self.rect.with_min_x(start).with_max_x(stop);
                 let segment = painter.with_clip_rect(painter.clip_rect().intersect(clip));
-                segment.rect_filled(track, 2, rail);
+                segment.rect_filled(track, radius, rail);
                 if let Some((point, _)) = hovered {
                     segment.rect_filled(
                         track.with_max_x(point.x),
-                        2,
+                        radius,
                         Color32::from_white_alpha(164),
                     );
                 }
                 if handle > start {
-                    segment.rect_filled(track.with_max_x(handle), 2, played);
+                    segment.rect_filled(track.with_max_x(handle), radius, played);
                 }
             }
             start = start.max(boundary + 0.5);
         }
-        if enabled {
+        if let Some(hot) = handle_hot
+            && (!capsule || hot)
+        {
             painter.circle_filled(pos2(handle, y), if hot { 6.5 } else { 5.0 }, played);
         }
         if let Some((point, _)) = hovered
@@ -4566,15 +4788,19 @@ fn remaining_time_can_follow_the_playback_rate() {
 
 fn end_time_label(end: f64, position: f64, prefs: &PlayerPreferences, speed: f64) -> String {
     if prefs.remaining_time {
-        let rate = if prefs.speed_adjusted_remaining && speed.is_finite() && speed > 0.0 {
-            speed
-        } else {
-            1.0
-        };
-        format!("−{}", clock((end - position).max(0.0) / rate))
+        remaining_time_label(end, position, prefs, speed)
     } else {
         clock(end)
     }
+}
+
+fn remaining_time_label(end: f64, position: f64, prefs: &PlayerPreferences, speed: f64) -> String {
+    let rate = if prefs.speed_adjusted_remaining && speed.is_finite() && speed > 0.0 {
+        speed
+    } else {
+        1.0
+    };
+    format!("−{}", clock((end - position).max(0.0) / rate))
 }
 
 fn toggle_time_display(ui: &Ui, response: egui::Response, remaining: &mut bool) {
@@ -4809,6 +5035,75 @@ fn playlist_uses_the_page_background_and_eight_point_thumbnail_gaps() {
             output.drop_without_applying_deltas();
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn dropping_subtitles_in_the_stream_player_claims_only_subtitle_files() {
+    use std::sync::Arc;
+
+    #[derive(Debug)]
+    struct DroppedFile(PathBuf);
+
+    impl egui::DroppedFile for DroppedFile {
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+
+        fn bytes(&self) -> Result<Vec<u8>, String> {
+            panic!("the player should pass the file path to mpv")
+        }
+    }
+
+    let ctx = Context::default();
+    let service = Service::start_with(ctx.clone(), || anyhow::bail!("isolated stream drop"));
+    let mut app = super::MyTube::new(&ctx, None, false, service);
+    app.watch.video = Some(Video::from_stream(
+        StreamLink::parse("https://example.org/live.m3u8").unwrap(),
+    ));
+    let dir = tempfile::tempdir().unwrap();
+    let subtitles = dir.path().join("English captions.SRT");
+    let video = dir.path().join("video.mp4");
+    std::fs::write(&subtitles, "1\n00:00:00,000 --> 00:00:02,000\nSubtitle\n").unwrap();
+    let mut input = egui::RawInput {
+        dropped_files: vec![
+            Arc::new(DroppedFile(subtitles.clone())),
+            Arc::new(DroppedFile(video.clone())),
+        ],
+        ..Default::default()
+    };
+    app.raw_input_hook(&ctx, &mut input);
+    assert_eq!(input.dropped_files.len(), 1);
+    assert_eq!(input.dropped_files[0].path(), video);
+    assert!(
+        app.watch
+            .take_dropped_subtitles(&Playback::default())
+            .is_empty()
+    );
+    let mut ready = Playback::default();
+    ready.ready = true;
+    assert_eq!(
+        app.watch.take_dropped_subtitles(&ready).as_slice(),
+        std::slice::from_ref(&subtitles)
+    );
+    assert!(app.watch.take_dropped_subtitles(&ready).is_empty());
+
+    input
+        .dropped_files
+        .push(Arc::new(DroppedFile(subtitles.clone())));
+    app.raw_input_hook(&ctx, &mut input);
+    app.watch.open(
+        Video::from_stream(StreamLink::parse("https://example.org/other.m3u8").unwrap()),
+        None,
+        &app.service,
+    );
+    assert!(app.watch.dropped_subtitles.is_empty());
+
+    input.dropped_files.push(Arc::new(DroppedFile(subtitles)));
+    app.watch.minimize();
+    app.raw_input_hook(&ctx, &mut input);
+    assert_eq!(input.dropped_files.len(), 2);
+    assert!(app.watch.dropped_subtitles.is_empty());
 }
 
 #[cfg(test)]
@@ -5789,7 +6084,7 @@ fn mini_controls_follow_pointer_activity_in_both_viewports_and_all_themes() {
 fn mini_overlay_targets_fit_beside_the_progress_controls() {
     let video = Rect::from_min_size(pos2(20.0, 20.0), vec2(240.0, 135.0));
     for position in [ProgressBarPosition::Top, ProgressBarPosition::Bottom] {
-        let strip = control_bar::mini_timeline(video, ControlBarLayout::Classic, position);
+        let strip = control_bar::mini_timeline(video, ControlBarLayout::Classic, position, false);
         let [open, close] = mini_actions(video);
         for button in [open, close] {
             assert_eq!(button.top(), video.top() + 7.0);
@@ -5798,6 +6093,34 @@ fn mini_overlay_targets_fit_beside_the_progress_controls() {
         }
         assert!(open.center().x < close.center().x);
         assert!(!open.intersects(close));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn liquid_mini_transport_fits_between_the_corners_and_timeline() {
+    for size in [vec2(220., 124.), vec2(340., 191.), vec2(360., 220.)] {
+        let video = Rect::from_min_size(pos2(20., 30.), size);
+        for position in [ProgressBarPosition::Top, ProgressBarPosition::Bottom] {
+            let strip =
+                control_bar::mini_timeline(video, ControlBarLayout::Floating, position, true);
+            let [back, play, forward] = mini_transport(video, strip);
+            assert_eq!(play.center(), video.center());
+            assert!(back.right() < play.left() && play.right() < forward.left());
+            for button in [back, play, forward] {
+                assert!(video.contains_rect(button));
+                assert!(!button.intersects(strip));
+                assert!(
+                    mini_actions(video)
+                        .iter()
+                        .all(|corner| !corner.intersects(button))
+                );
+            }
+            if position == ProgressBarPosition::Bottom {
+                let track = strip.shrink2(vec2(14., 0.));
+                assert!(slider_bounds(track, 600.).width() < track.width());
+            }
+        }
     }
 }
 
@@ -6122,7 +6445,14 @@ fn independent_rail_style_changes_only_the_track_in_every_theme() {
             let saved = serde_json::to_vec(&prefs).unwrap();
             watch.restore_preferences(serde_json::from_slice(&saved).unwrap());
             let output = ctx.run_ui(Default::default(), |ui| {
-                Rail { rect, end: 60. }.paint(ui, &Playback::default(), 30., None, true, false)
+                Rail { rect, end: 60. }.paint(
+                    ui,
+                    &Playback::default(),
+                    30.,
+                    None,
+                    Some(false),
+                    false,
+                )
             });
             let height = if style.unwrap_or(interface_theme).glass_ui() {
                 4.

@@ -104,8 +104,13 @@ def build(app, dmg):
         shutil.copy2(scripts / "Install MyTube.command", stage)
         shutil.copy2(scripts.parent / "install.sh", stage / ".install.sh")
         image = Path(work) / "MyTube.dmg"
-        run("hdiutil", "create", "-volname", "MyTube", "-format", "ULMO",
-            "-srcfolder", stage, image)
+        # Master the filesystem without the temporary writable mount that
+        # caused "Resource busy" failures with create -srcfolder in CI.
+        # UDF keeps executable permissions without adding FinderInfo to signed files.
+        filesystem = Path(work) / "filesystem.iso"
+        run("hdiutil", "makehybrid", "-udf", "-udf-volume-name", "MyTube",
+            "-o", filesystem, stage)
+        run("hdiutil", "convert", filesystem, "-format", "ULMO", "-o", image)
         image.replace(dmg)
 
 

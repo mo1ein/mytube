@@ -701,6 +701,103 @@ mod tool_tests {
         time::{Duration, Instant},
     };
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires FFmpeg, libmpv and access to macOS power assertions"]
+    fn native_video_playback_keeps_the_display_awake() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("movie.mp4");
+        let encoded = Command::new("ffmpeg")
+            .args([
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=160x90:rate=10",
+                "-t",
+                "20",
+                "-c:v",
+                "mpeg4",
+            ])
+            .arg(&path)
+            .status()?;
+        ensure!(encoded.success(), "could not generate fixture");
+        let movie = Video {
+            stream: None,
+            id: 1,
+            rev: 0,
+            title: "Movie".into(),
+            ext: "mp4".into(),
+            stamp: crate::model::Stamp::read(&path)?,
+            path,
+            added: 0,
+            created: None,
+            media: Default::default(),
+        };
+        let core = Client::open()?;
+        core.command_sync(&[c"set", c"vo", c"null"])?;
+        let state = Arc::new(Mutex::new(Playback::default()));
+        let (commands, incoming) = unbounded();
+        let worker_state = state.clone();
+        let worker = thread::spawn(move || {
+            control_loop(
+                core,
+                incoming,
+                Default::default(),
+                worker_state,
+                Default::default(),
+            );
+        });
+        let asserted = || -> Result<bool> {
+            let output = Command::new("/usr/bin/pmset")
+                .args(["-g", "assertions"])
+                .output()?;
+            ensure!(output.status.success(), "could not read power assertions");
+            let owner = format!("pid {}(", std::process::id());
+            Ok(std::str::from_utf8(&output.stdout)?.lines().any(|line| {
+                let line = line.trim_start();
+                line.starts_with(&owner) && line.contains("PreventUserIdleDisplaySleep")
+            }))
+        };
+        let wait_for = |expected: bool| -> Result<()> {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                if asserted()? == expected {
+                    return Ok(());
+                }
+                ensure!(
+                    Instant::now() < deadline,
+                    "expected display sleep assertion: {expected}"
+                );
+                thread::sleep(Duration::from_millis(40));
+            }
+        };
+        let result = (|| {
+            wait_for(false)?;
+            commands.send(Control::Load(Load {
+                video: Box::new(movie),
+                start: None,
+                paused: false,
+                id: 0,
+            }))?;
+            wait_for(true)
+                .with_context(|| format!("playback state: {:?}", state.lock().unwrap()))?;
+            commands.send(Control::SetPaused(true))?;
+            wait_for(false)?;
+            commands.send(Control::SetPaused(false))?;
+            wait_for(true)?;
+            commands.send(Control::Seek(19.8))?;
+            wait_for(false)?;
+            commands.send(Control::SetPaused(false))?;
+            wait_for(true)
+        })();
+        commands.send(Control::Exit)?;
+        worker.join().unwrap();
+        result?;
+        wait_for(false)
+    }
+
     #[test]
     #[ignore = "requires libmpv and a yt-dlp fixture that reports a sign-in requirement"]
     fn youtube_sign_in_reaches_player_state() -> Result<()> {
